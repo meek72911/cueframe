@@ -43,16 +43,19 @@ def decode(result, name, minimum):
           "GPU sample",result.get("recording_gpu"))
     path = Path(file["path"])
     assert path.suffix.lower()=='.mp4'
-    assert path.resolve().is_relative_to(TEST.resolve())
+    # Rust returns a canonical Windows extended-length path while RUNNER_TEMP
+    # can be a short DOS path. Check actual directory identity, not spelling.
+    assert any(parent.samefile(TEST) for parent in path.resolve().parents)
+    path=Path(str(path).removeprefix(chr(92)*2+"?"+chr(92)))
     assert Path(result["report_path"]).is_file()
     args = [FFMPEG, "-loglevel", "error", "-nostdin", "-xerror", "-i", str(path),
-            "-map","0:v:0","-progress","pipe:1","-f", "null", "-"]
+            "-map","0:v:0","-fps_mode:v","passthrough","-enc_time_base:v","1:1000","-progress","pipe:1","-f", "null", "-"]
     progress = subprocess.check_output(args, text=True, timeout=60)
     frames = [int(line[6:]) for line in progress.splitlines() if line.startswith("frame=")]
     assert frames and frames[-1] == file["frames"], frames
     print(name, "decoded frames", frames[-1])
     # Only the generated pattern may leave this job. No raw reports or profiles.
-    if name=="full":
+    if name=="direct":
         import shutil
         shutil.copyfile(path, ROOT / "Windows-pattern.mp4")
 
@@ -62,9 +65,12 @@ def verify(url):
     code, result = call(url,"check",options)
     assert code == 200, result
     decode(result,"full",29.5)
+    code, direct = call(url,"check",dict(options,composite=False,iso=True))
+    assert code == 200,direct
+    decode(direct,"direct",29.5)
     token = secrets.token_hex(16)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        take = pool.submit(call,url,"check",dict(options,request_id=token,duration_seconds=45))
+        take = pool.submit(call,url,"check",dict(options,request_id=token,duration_seconds=45,composite=False,iso=True))
         time.sleep(10)
         assert call(url,"finish_take",{"request_id":"stale"})[0] == 400
         code, ack = call(url,"finish_take",{"request_id":token})
