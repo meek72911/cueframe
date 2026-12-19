@@ -16,7 +16,8 @@ if action == "devices":
         "displays": [{"id": "panel", "name": "Laptop", "main": True,
                       "width": 1920, "height": 1080}],
         "cameras": [{"id": "usb", "name": "Webcam"}],
-        "microphones": [{"id": "mic", "name": "Headset", "default": True}],
+        "microphones": [{"id": "mic", "name": "Headset", "default": True},
+                        {"id": "card-audio", "name": "HDMI", "default": False}],
         "windows": [
             {"app": "scrcpy", "id": 31, "title": "Phone", "bundle_id": r"C:\Tools\scrcpy.exe"},
             {"app": "Editor", "id": 33, "title": "Notes", "bundle_id": r"C:\Apps\Editor.exe"},
@@ -51,6 +52,9 @@ elif action == "record":
     assert setup["canvas"]["fps"] == 30
     assert setup["recording"]["program"]["enabled"]
     seconds = int(args[5])
+    if seconds == 5:
+        print("error: camera.format: private device ID", file=sys.stderr)
+        sys.exit(1)
     folder = Path(args[7]) / "Project with spaces"
     folder.mkdir(exist_ok=True)
     clip = folder / "example.mp4"
@@ -58,7 +62,7 @@ elif action == "record":
         clip.write_bytes(b"fixture only")
     elif clip.exists():
         clip.unlink()
-    print(json.dumps({
+    report = {
         "folder": str(folder), "duration_seconds": seconds,
         "errors": ["private device failure"] if seconds == 2 else [],
         "warnings": [], "files": [{
@@ -67,7 +71,20 @@ elif action == "record":
             "dropped_frames": 3 if seconds == 2 else 0,
             "audio_dropouts": 1 if seconds == 2 else 0,
         }]
-    }))
+    }
+    file = report["files"][0]
+    if seconds == 6:
+        del file["audio_dropouts"]
+    if seconds == 7:
+        report["video_recovery"] = {"incident_count": 1, "incidents": []}
+        file["audio_stops"] = [{"source": "voice", "reason": "private"}]
+    if seconds == 8:
+        report["files"].append(dict(file))
+    if seconds == 9:
+        file["duration_seconds"] = 2
+    if seconds == 10:
+        report["captures"] = [{"source": "main-video", "frames_captured": 0}]
+    print(json.dumps(report))
     sys.exit(int(seconds == 2))
 else:
     raise AssertionError("Unrecognized command")

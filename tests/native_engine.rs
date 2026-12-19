@@ -81,6 +81,10 @@ fn local_cli_contract() {
         json!({"primary_camera":"usb","camera":"usb"}),
         json!({"system_audio":true,"audio_input":"same"}),
         json!({"display":"abc\n--source camera"}),
+        json!({"mic":true,"audio_input":"mic"}),
+        json!({"camera":"old-camera-id"}),
+        json!({"mic":true,"mic_id":"old-mic-id"}),
+        json!({"display":"main","primary_camera":"usb"}),
         json!({"window_id":31,"window_app":"scrcpy"}),
         json!({"window_app":"","window_title":""}),
         json!({"window_id":31,"window_title":"Phone","window_app":"scrcpy","display":"panel"}),
@@ -122,7 +126,7 @@ fn local_cli_contract() {
 
     let preset = call(
         "preset",
-        json!({"test_pattern":true,"camera":"facecam","corner":"tr","height":1080,
+        json!({"test_pattern":true,"camera":"usb","corner":"tr","height":1080,
         "composite":true,"iso":true,"mic":true,"mic_offset_ms":85,"duck":true,"system_audio":true,
         "stream":{"url":"must-never-appear"}}),
     )
@@ -153,12 +157,33 @@ fn local_cli_contract() {
     assert_eq!(err["errors"], 1);
     assert_eq!(err["dropped_frames"], 3);
     assert_eq!(err["audio_dropouts"], 1);
-    assert!(err["report_path"].is_null());
+    assert!(Path::new(err["report_path"].as_str().unwrap()).is_file());
+    assert_ne!(err["report_path"], ok["report_path"]);
     assert_eq!(fs::read(report).unwrap(), saved);
     assert!(!err.to_string().contains("private"));
     let missing = call("check", json!({"composite":true,"duration_seconds":4})).unwrap();
     assert_eq!(missing["files"][0]["exists"], false);
     assert_eq!(missing["ok"], false);
+    let fault = call("check", json!({"composite":true,"duration_seconds":5})).unwrap_err();
+    assert!(fault.contains("camera") && !fault.contains("private"));
+    let partial = call("check", json!({"composite":true,"duration_seconds":6})).unwrap();
+    assert_eq!(partial["metrics_incomplete"], true);
+    assert_eq!(partial["files"][0]["exists"], true);
+    assert_eq!(partial["ok"], false);
+    let interrupted = call("check", json!({"composite":true,"duration_seconds":7})).unwrap();
+    assert_eq!(interrupted["audio_stops"], 1);
+    assert_eq!(interrupted["ok"], false);
+    assert!(!interrupted.to_string().contains("private"));
+    let duplicate = call(
+        "check",
+        json!({"composite":true,"iso":true,"duration_seconds":8}),
+    )
+    .unwrap();
+    assert_eq!(duplicate["ok"], false);
+    let short = call("check", json!({"composite":true,"duration_seconds":9})).unwrap();
+    assert_eq!(short["ok"], false);
+    let camera=call("check",json!({"composite":true,"primary_camera":"usb","duration_seconds":10,"mic":true,"audio_input":"card-audio"})).unwrap();
+    assert_eq!(camera["ok"], false);
     assert_eq!(folder.read_dir().unwrap().count(), 3);
     fs::remove_dir_all(folder).unwrap();
 }

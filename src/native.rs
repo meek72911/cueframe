@@ -68,13 +68,7 @@ fn windows(v: &Value) -> Reply {
 // Windows Isocast 0.0.11 find_window matches app substrings OR executable
 // paths, then case-insensitive title substrings. Largest wins. Bind to the
 // full path, reject a second match, and never fall back to a display.
-fn verify_window(exe: &Path, o: &Value, plan: &mut Value) -> Result<(), String> {
-    let mut cmd = command(exe)?;
-    cmd.arg("devices");
-    let (snapshot, success) = invoke(cmd, 45)?;
-    if !success {
-        return Err(WINDOW_CHANGED.into());
-    }
+fn verify_window(snapshot: &Value, o: &Value, plan: &mut Value) -> Result<(), String> {
     let rows = list(&snapshot["windows"]);
     let selected = rows
         .iter()
@@ -108,6 +102,77 @@ fn verify_window(exe: &Path, o: &Value, plan: &mut Value) -> Result<(), String> 
     Ok(())
 }
 
+// Upstream accepts partial device names and "default" can point to a capture
+// card after it is plugged in. Check exact picker IDs before starting. Reuse
+// a single snapshot for the entire group, and skip it for a synthetic test.
+fn verify_inputs(exe: &Path, o: &Value, plan: &mut Value) -> Result<(), String> {
+    let window = plan["sources"][0]["kind"] == "window";
+    let card_audio = selector(o, "audio_input")?;
+    let ids = [
+        (
+            "cameras",
+            selector(o, "primary_camera")?,
+            "capture card or camera",
+        ),
+        ("cameras", selector(o, "camera")?, "facecam"),
+        ("microphones", card_audio, "game audio input"),
+        (
+            "microphones",
+            if flag(o, "mic")? {
+                selector(o, "mic_id")?
+            } else {
+                ""
+            },
+            "microphone",
+        ),
+        ("displays", selector(o, "display")?, "display"),
+    ];
+    if !window && ids.iter().all(|(_, id, _)| id.is_empty()) {
+        return Ok(());
+    }
+    let mut cmd = command(exe)?;
+    cmd.arg("devices");
+    let (snapshot, success) = invoke(cmd, 45)?;
+    if !success {
+        return Err("Unable to check the selected devices. Refresh and try again.".into());
+    }
+    if window {
+        verify_window(&snapshot, o, plan)?;
+    }
+    for (group, id, what) in ids {
+        if id.is_empty() || (group == "displays" && id == "main") {
+            continue;
+        }
+        let Some(dev) = list(&snapshot[group]).iter().find(|d| d["id"] == id) else {
+            return Err(format!(
+                "The selected {what} is no longer available. Reconnect it and refresh devices."
+            ));
+        };
+        if dev["suspended"] == true {
+            return Err(format!(
+                "The {what} is unavailable. Close other camera apps and try again."
+            ));
+        }
+    }
+    if !card_audio.is_empty() && flag(o, "mic")? && selector(o, "mic_id")?.is_empty() {
+        let default = list(&snapshot["microphones"])
+            .iter()
+            .find(|d| d["default"] == true)
+            .and_then(|d| d["id"].as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or("Choose a specific microphone when using a separate game audio input.")?;
+        if default == card_audio {
+            return Err("Your default mic is also the game audio input. Choose a different mic to prevent echo.".into());
+        }
+        if let Some(voice) = plan["sources"]
+            .as_array_mut()
+            .and_then(|a| a.iter_mut().find(|s| s["id"] == "voice"))
+        {
+            voice["device"] = json!(default);
+        }
+    }
+    Ok(())
+}
 // Inputs become data fields, never command fragments. Only generate documented
 // source kinds. In particular a remote URL, plugin, stream key or nested setup
 // supplied by a client cannot become an output of the recording.
@@ -140,7 +205,8 @@ fn setup(o: &Value) -> Reply {
     if !game_input.is_empty() && (desktop || (mic && game_input == mic_id)) {
         return Err("Choose one game audio source, separate from the mic.".into());
     }
-    if pattern && !primary.is_empty() {
+    if (pattern && !primary.is_empty()) || (!display.is_empty() && (pattern || !primary.is_empty()))
+    {
         return Err("Choose one main video source.".into());
     }
     let window = o.get("window_app").is_some()
@@ -281,13 +347,78 @@ pub(crate) fn command(exe: &Path) -> Result<Command, String> {
 
 // Drain stdout concurrently to avoid filling the pipe. Do not forward raw
 // output, logs, window titles, previous recordings or stream data to the UI.
+fn guidance(error: &str) -> &'static str {
+    let s = error.to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|t| s.contains(t));
+    if has(&[
+        "isolated daemon exited",
+        "could not launch isolated daemon",
+        "isocastd.exe not found",
+    ]) {
+        "The private recorder could not start. Extract the full package and check that the engine folder is intact."
+    } else if has(&[
+        "screen.title",
+        "screen.app",
+        "screen.display",
+        "window closed",
+    ]) {
+        "The selected window or display is unavailable. Reopen it and refresh the source list."
+    } else if has(&["camera.", "camera capture", "media source", "video device"]) {
+        "The camera or capture card could not start. Check Windows camera access and close apps using the device."
+    } else if has(&[
+        "audio.device",
+        "microphone",
+        "wasapi",
+        "audio endpoint",
+        "loopback",
+    ]) {
+        "The sound input could not start. Check Windows microphone access and select the current audio device."
+    } else if has(&[
+        "disk space",
+        "disk full",
+        "free space",
+        "no space left",
+        "insufficient space",
+    ]) {
+        "The recording drive needs more free space. Clear space and retry."
+    } else if has(&["nvenc", "encoder", "d3d11", "d3d12", "dxgi"]) {
+        "Video encoding failed. Try 720p, disable separate files and check the graphics driver."
+    } else if has(&["access denied", "access is denied", "permission denied"]) {
+        "Access was denied. Check capture permissions and make sure the recording folder is writable."
+    } else {
+        "Isocast returned no usable result. Check Diagnostics and the recordings folder before retrying."
+    }
+}
 pub(crate) fn invoke(mut cmd: Command, timeout: u64) -> Result<(Value, bool), String> {
-    const FAILED:&str="Isocast returned no usable result. Check the installed version, device permissions and free disk space.";
+    let failed = guidance("");
     let mut child = cmd
+        .stderr(Stdio::piped())
         .arg("--json")
         .spawn()
         .map_err(|_| "Cannot launch Isocast. Check the installation.")?;
-    let out = child.stdout.take().ok_or(FAILED)?;
+    let out = child.stdout.take().ok_or(failed)?;
+    // Keep a bounded sample only for local classification. Never echo stderr,
+    // which can include stream URLs, device IDs and other open window titles.
+    let mut stderr = child.stderr.take().ok_or(failed)?;
+    let (hint_tx, hint_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.by_ref().take(65536).read_to_end(&mut bytes);
+        // Only the integration test binary can expose diagnostics from
+        // the isolated, generated colour-bar probe. Never log real inputs.
+        #[cfg(test)]
+        if std::env::var("CUEFRAME_PATTERN_DIAGNOSTICS").as_deref() == Ok("1")
+            && std::env::var("ISOCAST_TEST_RECORD").as_deref() == Ok("1")
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        {
+            eprintln!(
+                "Synthetic engine probe: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let _ = hint_tx.send(guidance(&String::from_utf8_lossy(&bytes)));
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    });
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -316,8 +447,12 @@ pub(crate) fn invoke(mut cmd: Command, timeout: u64) -> Result<(Value, bool), St
     };
     let bytes = rx
         .recv_timeout(Duration::from_secs(2))
-        .map_err(|_| FAILED)?;
-    let report = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
+        .map_err(|_| failed)?;
+    let report = serde_json::from_slice(&bytes).map_err(|_| {
+        hint_rx
+            .recv_timeout(Duration::from_millis(250))
+            .unwrap_or(failed)
+    })?;
     Ok((report, status.success()))
 }
 
@@ -431,23 +566,31 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
     if !folder.starts_with(root) {
         return Err("Isocast returned a folder outside the selected location.".into());
     }
-    let duration = v["duration_seconds"].as_f64().ok_or(bad)?;
-    let errors = v["errors"].as_array().ok_or(bad)?.len();
-    let warnings = v["warnings"].as_array().ok_or(bad)?.len();
+    let mut incomplete =
+        !v["duration_seconds"].is_number() || !v["errors"].is_array() || !v["warnings"].is_array();
+    let duration = v["duration_seconds"].as_f64().unwrap_or_default();
+    let errors = list(&v["errors"]).len();
+    let warnings = list(&v["warnings"]).len();
     let mut files = vec![];
     let mut drops = 0u64;
     let mut dropouts = 0u64;
     let mut missing = false;
     let mut missing_audio = false;
-    let mut stopped = false;
+    let mut stopped = 0usize;
+    let mut short = false;
     let record = &plan["recording"];
     let has_audio = !list(&record["program"]["audio"]).is_empty();
-    let expected = usize::from(record["program"]["enabled"] == true)
-        + if record["iso"]["enabled"] == true {
-            list(&record["iso"]["sources"]).len()
-        } else {
-            0
-        };
+    let mut expected = vec![];
+    if record["program"]["enabled"] == true {
+        expected.push("program");
+    }
+    if record["iso"]["enabled"] == true {
+        expected.extend(
+            list(&record["iso"]["sources"])
+                .iter()
+                .filter_map(Value::as_str),
+        )
+    }
     for f in v["files"].as_array().ok_or(bad)? {
         let original = folder.join(f["path"].as_str().ok_or(bad)?);
         let path = fs::canonicalize(&original).unwrap_or(original);
@@ -460,13 +603,27 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
         }
         let exists = fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&folder))
             && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
-        let frames = f["frames"].as_u64().ok_or(bad)?;
-        let dropped = f["dropped_frames"].as_u64().ok_or(bad)?;
-        let audio_dropouts = f["audio_dropouts"].as_u64().ok_or(bad)?;
+        // Keep the working recordings accessible even with partial counters.
+        incomplete |= ["frames", "dropped_frames", "audio_dropouts"]
+            .iter()
+            .any(|k| !f[*k].is_u64())
+            || !f["audio"].is_array();
+        let frames = f["frames"].as_u64().unwrap_or_default();
+        let dropped = f["dropped_frames"].as_u64().unwrap_or_default();
+        let audio_dropouts = f["audio_dropouts"].as_u64().unwrap_or_default();
         let audio_tracks = list(&f["audio"]).len();
         missing |= !exists || frames == 0;
         missing_audio |= has_audio && audio_tracks == 0;
-        stopped |= !list(&f["audio_stops"]).is_empty();
+        if f["source"] != "program" {
+            missing_audio |= list(&record["iso"]["audio"])
+                .iter()
+                .any(|id| !list(&f["audio"]).contains(id));
+        }
+        expected.retain(|id| f["source"] != *id);
+        stopped += list(&f["audio_stops"]).len();
+        short |= f["duration_seconds"]
+            .as_f64()
+            .is_some_and(|len| len + 0.5 < duration);
         drops = drops.saturating_add(dropped);
         dropouts = dropouts.saturating_add(audio_dropouts);
         files.push(
@@ -478,24 +635,55 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
     if !success || errors > 0 {
         tips.push("Isocast reported a problem. Review its diagnostics before trying again.")
     }
-    if missing || files.len() < expected {
+    if incomplete {
+        tips.push(
+            "Some recording stats are missing. Treat the counts as partial and review playback.",
+        );
+    }
+    if missing || !expected.is_empty() {
         tips.push("Missing or empty recording. Check free space and reconnect the source.")
     }
-    if duration + 0.5 < seconds as f64 {
+    if short || duration + 0.5 < seconds as f64 {
         tips.push("The recording ended early. Check free disk space and device access.")
     }
     if drops > 0 {
-        tips.push("The encoder missed frames. Try 720p and disable separate files.")
+        tips.push("Frames were missed. Check the sources, try 720p and disable separate files.")
     }
-    if dropouts > 0 || missing_audio || stopped {
+    let recovery = &v["video_recovery"];
+    if recovery["incident_count"].as_u64().unwrap_or_default() > 0
+        || recovery["history_limited"] == true
+        || !list(&recovery["incidents"]).is_empty()
+    {
+        tips.push("Video was interrupted. Check the recording for freezes or gaps.");
+    }
+    if list(&v["captures"]).iter().any(|c| {
+        c["frames_captured"] == 0
+            && list(&plan["sources"])
+                .iter()
+                .any(|s| s["id"] == c["source"] && s["kind"] == "camera")
+    }) {
+        tips.push(
+            "A camera or capture card supplied no new frames. Check its preview and connection.",
+        );
+    }
+    if dropouts > 0 || missing_audio || stopped > 0 {
         tips.push("Check your audio device, reconnect it and listen again.")
     }
     if warnings > 0 {
         tips.push("Review the warnings in the saved Isocast report.")
     }
     // Never replace an earlier report, even if an upstream version reuses folders.
-    let report_path = folder.join("Cueframe-check.json");
-    let saved = write_new(&report_path, v).is_ok();
+    let mut report_path = folder.join("Cueframe-check.json");
+    let saved = match write_new(&report_path, v) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            getrandom::u64().is_ok_and(|unique| {
+                report_path = folder.join(format!("Cueframe-check-{unique:016x}.json"));
+                write_new(&report_path, v).is_ok()
+            })
+        }
+        Err(_) => false,
+    };
     if !saved {
         tips.push("Could not save the report. Your recording files were left untouched.")
     }
@@ -507,6 +695,7 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
     Ok(
         json!({"folder":folder,"report_path":saved.then_some(report_path),"files":files,
         "duration_seconds":duration,"dropped_frames":drops,"audio_dropouts":dropouts,
+        "audio_stops":stopped,"metrics_incomplete":incomplete,
         "errors":errors,"warnings":warnings,"tips":tips,"ok":ok}),
     )
 }
@@ -552,8 +741,8 @@ pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
             let root =
                 fs::canonicalize(folder).map_err(|_| "Cannot find the recordings folder.")?;
             plan["recording"]["folder"] = json!(root);
-            if action != "validate" && plan["sources"][0]["kind"] == "window" {
-                verify_window(exe, options, &mut plan)?;
+            if action != "validate" {
+                verify_inputs(exe, options, &mut plan)?;
             }
             if action == "preset" {
                 plan["recording"]["program"]["enabled"] = json!(true);
