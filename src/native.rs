@@ -1,7 +1,10 @@
 //! Isocast 0.0.11 native bridge. We create a fresh, local-only setup for each
-//! run and call foreground 'record', which owns a private isocastd process.
+//! run. Windows uses an attached child. Other hosts use foreground record.
 //! Never use 'start', 'apply' or 'stop' on somebody's existing live session.
 //! Schema references are in isocast-protocol/src/{lib,api,source,devices}.rs.
+#[cfg(windows)]
+#[path = "owned.rs"]
+mod owned;
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -774,14 +777,24 @@ pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
                     .collect();
                 return Ok(json!({"valid":success && v["valid"]==true,"issues":issues}));
             }
-            cmd.arg("record")
-                .arg(&temp.0)
-                .arg("--seconds")
-                .arg(seconds.to_string())
-                .arg("--folder")
-                .arg(&root);
-            let (report, success) = invoke(cmd, seconds as u64 + 90)?;
-            summarize(&report, &root, success, seconds as u64, &plan)
+            #[cfg(windows)]
+            {
+                let (report, success, route) = owned::record(exe, &temp.0, &root, seconds as u64)?;
+                let mut result = summarize(&report, &root, success, seconds as u64, &plan)?;
+                result["recording_gpu"] = route;
+                Ok(result)
+            }
+            #[cfg(not(windows))]
+            {
+                cmd.arg("record")
+                    .arg(&temp.0)
+                    .arg("--seconds")
+                    .arg(seconds.to_string())
+                    .arg("--folder")
+                    .arg(&root);
+                let (report, success) = invoke(cmd, seconds as u64 + 90)?;
+                summarize(&report, &root, success, seconds as u64, &plan)
+            }
         }
         _ => Err("Unknown native action.".into()),
     }

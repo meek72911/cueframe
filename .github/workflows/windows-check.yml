@@ -41,17 +41,9 @@ jobs:
           $cli = Join-Path $env:LOCALAPPDATA 'Programs\Isocast\isocast.exe'
           if (!(Test-Path $cli)) { throw "No Isocast CLI" }
           "ISOCAST_TEST_BIN=$cli" >> $env:GITHUB_ENV
-      - name: Check the original engine independently with generated video
-        run: |
-          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/Synthetic"
-          $pattern = '{"version":1,"name":"Check","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"source","kind":"test_pattern","width":1280,"height":720,"fps":30}],"scenes":[{"id":"studio","items":[{"source":"source","fit":"contain","rect":{"x":0,"y":0,"width":1280,"height":720}}]}],"recording":{"folder":".","program":{"enabled":true,"audio":[],"encoder":{"codec":"h264","container":"mp4"}},"iso":{"enabled":false,"sources":["source"],"audio":[],"encoder":{"codec":"h264","container":"mp4"}}}}'
-          $pattern | Set-Content "$dir/Pattern.json" -Encoding utf8NoBOM
-          & $env:ISOCAST_TEST_BIN --engine local record "$dir/Pattern.json" --folder "$dir" --seconds 3 --json
-          if ($LASTEXITCODE) { Write-Warning "Independent probe failed. Check the wrapper test below." }
-          exit 0
       - name: Build and test the Windows launcher
         run: |
-          cargo build --locked
+          cargo build --locked --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked
       - name: Verify the six native recording layouts
