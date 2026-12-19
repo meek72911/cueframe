@@ -1,10 +1,21 @@
-# Cueframe
+# Cueframe 0.2
 
 A Windows streaming preview built on the Isocast 0.0.11 Rust engine. Rehearse privately, fix sound and layout issues, then move your setup into Isocast and run the show.
 
 ## Start
 
-Extract the entire portable package and launch **Cueframe.exe**. A small local Rust server opens a window in Microsoft Edge or Chrome. The Windows package includes the upstream engine and desktop unchanged. Both are unsigned previews. The upstream installer targets Windows x64 build 19045 or later. Physical Windows testing is outstanding.
+Extract the entire portable package and launch **Cueframe.exe**. A small local Rust server opens a window in Microsoft Edge or Chrome. The Windows package includes the upstream engine and desktop unchanged. Both are unsigned previews. The upstream installer targets Windows x64 build 19045 or later. A hosted Windows machine produced a synthetic recording. Physical Windows gaming and public broadcasts remain unverified.
+
+## New in 0.2
+
+- **Direct recording** writes one video source at its original size without combining layers. It works with at most one sound input and no mic offset. A high-resolution source can still be demanding. For a combined layout on a slow PC, try 360p with extra files off.
+- Stop a timed private take early. A matching session ID prevents an old button from stopping the next recording.
+- Switch between your combined video and the separately recorded game and facecam. Review keeps the same playback time when possible.
+- Press **K** in Quick studio to mark a moment, add notes in Last take and export timestamps as CSV. The notes stay separate from check reports.
+- Review a previous report in Windows capture. The local report reader can suggest 720p and offer to apply lighter settings to the next check.
+- Quick studio switches to a silent break if the active picture is lost. Losing the game sound keeps the video visible. Neither action controls an external broadcast.
+- Live desk checks a visible active or uncertain stream every five seconds by default. It flags old readings and keeps the stop action available during a slow refresh.
+- Run the optional ten-second silent pattern check from bench/Check-Windows.cmd. See the guide for results and limitations.
 
 | Workspace | What it does | Where your work goes |
 | --- | --- | --- |
@@ -14,9 +25,13 @@ Extract the entire portable package and launch **Cueframe.exe**. A small local R
 
 **The two recording workflows are separate.** Quick studio keeps the preview local, even when a native broadcast is running. Disconnect active browser inputs before switching. The four scene buttons and keyboard shortcuts apply only to Quick studio. Use Windows capture to build a native collection.
 
+## Choosing the recording mode
+
+A [hosted Windows test](https://github.com/meek72911/cueframe/actions/runs/50543635791) used a software renderer and a silent 720p test pattern. Direct recording saved 900 frames in 30 seconds. The regular combined layout saved 106 frames in the same time. Both files decoded. Start with Direct for a single picture. If you need a combined scene, run a private check on your PC before using the recording. These results do not predict performance in a game or on a dedicated GPU.
+
 ## First show
 
-1. Start with **Windows capture → Test pattern → Record 30s privately**. Read the results and play the take. Then test your own inputs. Timing runs from the engine start. Allow extra time to open devices and finish saving.
+1. Start with **Windows capture → Test pattern → Direct recording → Record 30s privately**. Read the results and play the take. Then test your own inputs. Timing runs from the engine start. Allow extra time to open devices and finish saving.
 2. Use **Find devices** for cameras, cards and sound inputs. A PS5 needs compatible capture hardware. For a phone, mirror its screen on Windows first, then pick **App / phone → List open windows**. Window matching uses the app and title. Keep a unique, stable title. Check the result if the title or window changes.
 3. Select the mic and game sound separately. All PC sound can include other apps. For HDMI audio select the card's audio input if one is exposed. Do a clap test. Adjust mic timing and try again. Use headphones to avoid echo. Voice priority lowers game volume as you speak.
 4. **Save setup** creates a new file. **Use in Isocast** asks before creating and switching to a new collection and profile. With a facecam the setup includes combined, gameplay and camera scenes. Check active settings and destinations after switching. The original collection is still available in Isocast.
@@ -25,7 +40,7 @@ Extract the entire portable package and launch **Cueframe.exe**. A small local R
 ## Scope
 
 - A local rehearsal cannot predict upload capacity. Network outages, preview timing and encoder losses are different counters. The report shows native losses per file, summed across outputs. A track can exist but contain silence.
-- The **Check PC** GPU refers to the main Isocast engine. The private recorder has its own process and may choose another adapter. No automatic GPU switching or Windows speed advantage is claimed.
+- The **Check PC** GPU refers to the main Isocast engine. The private recorder samples its own renderer and encoder during a take when available. A software encoder may have no adapter. No automatic GPU switching or Windows speed advantage is claimed.
 - The Windows layout guide is schematic. Preview the actual show in the included Isocast desktop. Separate video files and higher resolutions cost GPU time and disk space.
 - Direct USB phone pairing, phone camera transport, automatic two-aspect live output in Cueframe, automated lip-sync correction and a signed installer are outside this preview.
 - Local checks, the UI and the optional AI report reader need no account. Isocast and any streaming service you choose have their own network and update behavior.

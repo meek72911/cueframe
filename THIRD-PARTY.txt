@@ -11,7 +11,8 @@ The following notices cover Cueframe's Rust dependencies and Windows runtime
 components. Each Cargo dependency below offers the MIT license. The original
 license text follows each package name.
 
-Rust standard library 1.90.0
+Rust standard library 1.100.1 (packaged MSVC build), 1.90.0 (GNU cross-build)
+https://doc.rust-lang.org/1.100.1/copyright.html
 https://doc.rust-lang.org/1.90.0/copyright.html
 https://thanks.rust-lang.org/
 

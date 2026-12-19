@@ -18,7 +18,9 @@ The installer option needs innoextract 1.13 with Inno Setup 7 support. Alternati
 
 SHA-256 `da90ec8c5f18df2e767e81ca23f6498dda3e0cf9bd06c9252eb79268fb677193`
 
-The launcher looks for engine/isocast.exe beside itself, then the per-user Isocast installation. Without an engine, only the private browser studio is exposed. The desktop UI uses a random loopback path, same-origin checks on commands, a content policy and a restricted set of CLI actions. The private recording path uses Isocast record with a fresh setup and its own recorder. Only an explicit collection import switches the live setup.
+The launcher looks for engine/isocast.exe beside itself, then the per-user Isocast installation. Without an engine, only the private browser studio is exposed. The desktop UI uses a random loopback path, same-origin checks on commands, a content policy and a restricted set of CLI actions. On Windows a private take launches isocastd as an ordinary child of Cueframe with its own IPC address, state, log and plug-in paths. An stdin lifetime pipe tells it to finish when the parent exits. The launcher checks the child PID and parent-owned status, starts a timed session and samples the GPU once. An early stop must match both the browser request ID and the engine session. In other environments the fallback is the foreground Isocast record command. Only an explicit collection import switches the live setup.
+
+The 0.2 package uses the MSVC binary built on the Windows runner with Rust 1.100.1. Its SHA-256 is `5283062bb93486294a8cf21518113fabc4449e8d6b8c2e4d89f2fb323df65bc7`. The executable was verified against the archived job output before packaging. The additional GNU notices describe the cross-build alternative.
 
 ## Optional local tools
 
@@ -44,11 +46,12 @@ cargo clippy --locked --all-targets -- -D warnings
 ISOCAST_TEST_BIN=/absolute/path/to/isocast cargo test --locked
 python tests/browser.py --full
 python tests/desk.py
+python tests/review.py
 python tests/relay.py --full
 git submodule update --init upstream/isocast
 (cd tests && ./reproduce.sh ../upstream/isocast)
 ```
 
-The source archive contains a Git bundle for restoring the independent repository. Clone the bundle before initializing the submodule. The MP4 test also accepts a separately extracted [source archive](https://github.com/anomalyco/isocast/archive/refs/tags/v0.0.11.tar.gz). The helper creates its own temporary build directory.
+The optional Git bundle in the source archive restores a local repository. The GitHub repository has a separate commit history with the same source tree. Clone the bundle before initializing the submodule. The MP4 test also accepts a separately extracted [source archive](https://github.com/anomalyco/isocast/archive/refs/tags/v0.0.11.tar.gz). The helper creates its own temporary build directory.
 
 On a Windows test PC set ISOCAST_TEST_BIN to the full path of engine/isocast.exe and ISOCAST_TEST_RECORD to 1. Run cargo test --locked --test native_engine to exercise a three-second private synthetic recording with no mic or screen. Review output manually. Use the in-app Windows capture check to test real hardware.

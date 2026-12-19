@@ -1,7 +1,7 @@
 Check Windows recording without sharing your screen
 
 Extract the full ZIP and double-click Check-Windows.cmd. It asks the bundled
-engine to record ten seconds of a silent 720p pattern. It uses no desktop,
+engine to record ten seconds of a silent 720p pattern in Direct mode. It uses no desktop,
 camera, microphone or public broadcast. Only this test's launcher is closed.
 If Windows blocks scripts, keep the policy unchanged. Use the test pattern
 in Cueframe instead.

@@ -8,6 +8,7 @@ A streamer should be able to answer three questions before going live. What can 
 | --- | --- |
 | Private rehearsal | Try the picture and sound for 30 seconds without contacting a streaming service. |
 | Screen or window | Show the full monitor or just one game or app. |
+| Direct recording | Save one source without composing a scene, or try 360p if you need a combined layout. |
 | Console setup | Select the HDMI capture card and its audio input separately. |
 | Phone screen | Add an Android or iPhone mirror window that is already running on the PC. |
 | Facecam | Place yourself in a corner, then switch to a close-up. |
@@ -19,15 +20,17 @@ A streamer should be able to answer three questions before going live. What can 
 | Save a setup | Build a reusable Isocast collection from the Windows capture choices. |
 | Live desk | Choose a configured service, switch scenes, check counters and stop that stream. |
 | Replay and markers | Save recent native footage or flag an event in a running recording. |
+| Mark a clip | Press K during a quick recording, then add notes and export the times. |
+| Local report reader | Open a saved check and get advice without an AI account. |
 | AI report reader | Let a compatible assistant explain one selected report without access to the controls. |
 | Benchmark helper | Compare system load across recording tools on the same Windows computer. |
 
 ## Engineering priorities
 
-1. **Prove the capture path.** Start with a silent pattern, then record a moving window, a mic and game sound. Require playback, a saved report and no unexplained interruptions. Test unplugging a camera, switching displays, filling a small test disk, sleep and recovery. Record which GPU is actually used during private capture.
+1. **Prove the capture path.** Start with a silent pattern, then record a moving window, a mic and game sound. Require playback, a saved report and no unexplained interruptions. Test unplugging a camera, switching displays, filling a small test disk, sleep and recovery. Compare the GPU sample from each private capture with the actual routes in the engine logs.
 2. **Protect gameplay.** Compare game-only, OBS, standalone Isocast and Cueframe on integrated graphics and Intel plus NVIDIA. Use the same game replay, encoder, bitrate, resolution, frame rate and preview state. Alternate run order. Log frame times, one-percent lows, CPU, GPU, RAM, missed output frames, audio gaps and sync. Repeat with hidden overlays and extra source files. Prioritize the first reproducible bottleneck. Choose 720p over a missed-frame 1080p setup only after measuring both.
 3. **Make hardware setup predictable.** Test a PS5 with USB capture, headset routing and passthrough. Test the iQOO mirror in both orientations, USB reconnect, notifications and audio sharing. Add a guided sound check for USB and HDMI delay. Avoid a dedicated phone pairing feature until these work reliably.
-4. **Qualify streaming.** With the account owner's approval use a private service test, disconnect the network briefly, confirm replay and recording integrity, then stop at the service. Add live telemetry and cancellation for private recordings before longer unattended sessions.
+4. **Qualify streaming.** With the account owner's approval use a private service test, disconnect the network briefly, confirm replay and recording integrity, then stop at the service. Check automatic live readings and early stop under load before longer unattended sessions.
 5. **Earn the next features.** Test native dual horizontal and vertical canvases with a shared game and independent facecam placement. Add a one-click combined export only where the GPU handles it. Test signed installation, clean uninstall, update rollback and recovery before public distribution.
 
 ## Why reuse the engine?

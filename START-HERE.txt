@@ -1,4 +1,4 @@
-CUEFRAME  •  WINDOWS x64 PREVIEW 0.1
+CUEFRAME  •  WINDOWS x64 PREVIEW 0.2
 
 Extract the entire ZIP. Keep the engine folder beside Cueframe.exe.
 Double-click Cueframe.exe. Edge or Chrome opens a local studio on this PC.
@@ -7,7 +7,8 @@ Use a trusted copy and leave Windows security protections enabled.
 
 TRY IT WITHOUT GOING LIVE
 
-1. Choose Windows capture. Keep Test pattern selected and sound off.
+1. Choose Windows capture. Select Test pattern and Direct recording.
+   Leave the camera and sound off.
 2. Click Record 30s privately. Let it finish. Choose Play last take.
 3. For a real rehearsal, choose Find devices. Select your PC display, the
    game window or a USB capture card. Add your mic and facecam if wanted.
@@ -19,15 +20,22 @@ TRY IT WITHOUT GOING LIVE
 PS5 needs a compatible HDMI capture card and an audio feed from the console.
 For a phone, mirror it to the PC first, then choose App / phone and select
 that window. Hide notifications. A full display shows everything on it.
-A private check is a fixed-length recording and finishes even if you close
-the page. Start at 720p. Check PC shows diagnostics for the main engine.
+If the recording stutters, try Direct recording for one picture and one
+audio source. It uses the original image size. To keep a combined layout,
+switch off extra files and choose 360p for a lower-load test.
+For a shorter take, select Stop and save and wait for the report. Closing
+the page does not cancel the recording. Select Play last take to review
+each saved angle. Choose Read a report to reopen a check and get advice.
+Use bench / Check-Windows.cmd for a ten-second silent test and text summary.
+If scripts are blocked, use Test pattern in the app instead.
 
 QUICK STUDIO
 
 This separate workspace has a live preview and short WebM recordings.
 Try the Intro, Gameplay, Camera and Break buttons. Press 4 for a silent
 break or M to mute your mic while the studio has focus. Keep the window
-visible. Choose Save video before closing. Disconnect all sources before
+visible. Press K to mark a moment. Add notes in Last take and save the
+markers as a CSV. Choose Save video before closing. Disconnect all sources before
 switching workspaces. Quick studio scenes never go live.
 
 GOING LIVE IS OPTIONAL
@@ -36,6 +44,8 @@ Windows capture > Use in Isocast creates and switches to a new collection.
 Live desk > Open Isocast opens the full studio. Check the program picture,
 mix and channel there. Enter the stream key only in Isocast. Return to
 Live desk, refresh and confirm the exact service you want to start.
+While the desk is visible it checks active streams every five seconds
+by default. If status becomes unknown, verify the stream in Isocast.
 Closing Cueframe does NOT end a broadcast. Stop the stream and confirm
 it ended in Isocast and on your streaming service.
 

@@ -24,7 +24,7 @@ function Get-CheckPath([string]$Path) {
 }
 
 Write-Host 'Cueframe | Windows recording check'
-Write-Host 'Making a silent 10-second 720p test pattern. Your screen and devices stay private.'
+Write-Host 'Direct recording of a silent 10-second 720p test pattern. Your screen and devices stay private.'
 try {
     [void][IO.Directory]::CreateDirectory($folder)
     $fix = 'Extract the entire ZIP first. Keep Cueframe.exe, bench and engine together.'
@@ -59,7 +59,7 @@ try {
     $req.ContentType = 'application/json'
     $req.Headers['Origin'] = ([uri]$url).GetLeftPart([UriPartial]::Authority)
     $req.Headers['X-Cueframe'] = '1'
-    $body = [Text.Encoding]::UTF8.GetBytes('{"test_pattern":true,"composite":true,"height":720,"duration_seconds":10}')
+    $body = [Text.Encoding]::UTF8.GetBytes('{"test_pattern":true,"composite":false,"iso":true,"height":720,"duration_seconds":10}')
     $req.ContentLength = $body.Length
     $stream = $req.GetRequestStream()
     try { $stream.Write($body, 0, $body.Length) } finally { $stream.Dispose() }
@@ -109,7 +109,7 @@ try {
         } finally { $server.Dispose() }
     }
 }
-$summary = @('Cueframe | Silent 720p test pattern', $heading) + $details + @(
+$summary = @('Cueframe | Direct mode | Silent 720p test pattern', $heading) + $details + @(
     $fix, 'This check does not test real devices, playback, game performance or a live connection.'
 )
 $summary | Write-Host
