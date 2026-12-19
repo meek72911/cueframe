@@ -31,7 +31,7 @@ pub fn print(path: String) -> Result<()> {
     Ok(())
 }
 
-fn summary(report: &Value) -> Option<String> {
+pub(crate) fn summary(report: &Value) -> Option<String> {
     let mut lines = if report.get("schema").is_some() {
         preview(report)?
     } else {
@@ -66,6 +66,9 @@ fn preview(r: &Value) -> Option<Vec<String>> {
         if (frames as f64) < seconds * 28.5 {
             out.push("The file is below the target frame rate. Try 720p with the studio visible and repeat with moving video.".into());
         }
+    }
+    if r["hidden"] == true {
+        out.push("The studio was hidden during this check. Keep it visible and repeat the test to rule out browser throttling.".into());
     }
     if r["interrupted"].as_bool()? {
         out.push(

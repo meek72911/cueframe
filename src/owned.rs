@@ -115,12 +115,47 @@ impl Drop for Owner {
         }
     }
 }
+use std::sync::{mpsc, Mutex};
+static CURRENT: Mutex<Option<(String, mpsc::SyncSender<()>)>> = Mutex::new(None);
+struct Active(mpsc::Receiver<()>);
+impl Active {
+    fn claim(id: &str) -> Result<Self> {
+        let (send, rx) = mpsc::sync_channel(1);
+        let mut slot = CURRENT.lock().unwrap();
+        if slot.is_some() {
+            return Err("Finish the current take first.".into());
+        }
+        *slot = Some((id.to_owned(), send));
+        Ok(Self(rx))
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        CURRENT.lock().unwrap().take();
+    }
+}
+pub(super) fn end(id: &str) -> Result<Value> {
+    let slot = CURRENT.lock().unwrap();
+    let Some((expected, sender)) = slot.as_ref() else {
+        return Err("The recorder is starting or the take already ended.".into());
+    };
+    if id.is_empty() || id != expected {
+        return Err("This control is for another take.".into());
+    }
+    sender
+        .try_send(())
+        .map_err(|_| "Already finishing the take.")?;
+    Ok(json!({"requested":true}))
+}
 pub(super) fn record(
     exe: &Path,
     setup: &Path,
     root: &Path,
     seconds: u64,
-) -> Result<(Value, bool, Value)> {
+    token: &str,
+) -> Result<(Value, bool, Value, bool)> {
+    let signal = Active::claim(token)?;
+    let mut early = false;
     let mut owner = Owner::launch(exe)?;
     owner.wait_ready()?;
     let mut start = owner.cli()?;
@@ -150,7 +185,11 @@ pub(super) fn record(
                 .saturating_sub(began.elapsed())
                 .max(Duration::from_millis(250))
         };
-        thread::sleep(wait);
+        let requested = !early && signal.0.recv_timeout(wait).is_ok();
+        if early {
+            thread::sleep(Duration::from_millis(250))
+        }
+
         let status = owner.status(false)?.ok_or(LOST)?;
         if status["state"] == "idle" && status["finalizing"] != true {
             if let Some(why) = status["last_error"].as_str() {
@@ -167,10 +206,21 @@ pub(super) fn record(
                 // The actual recordings live in a distinct user-selected root.
                 let _ = fs::remove_dir_all(&owner.dir);
             }
-            return Ok((report, closed, gpu));
+            return Ok((report, closed, gpu, early));
         }
         if status["session"] != started["session"] {
             return Err(LOST.into());
+        }
+        if requested && status["finalizing"] != true {
+            // Only stop this exact recording on the private, verified engine.
+            let session = started["session"].as_str().ok_or(LOST)?;
+            let mut stop = owner.cli()?;
+            stop.arg("stop").arg(format!("--session={session}"));
+            let (_, ok) = invoke(stop, 15)?;
+            if !ok {
+                return Err(LOST.into());
+            }
+            early = true;
         }
         if gpu.is_null() && status["state"] == "recording" {
             gpu = diagnostic(&status, false).unwrap_or_else(|_| json!({}));

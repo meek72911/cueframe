@@ -3,17 +3,22 @@
 //! Protocol reference: Isocast 0.0.11, api::{Live, Streaming, Status}, replay.
 use crate::native;
 use serde_json::{json, Value};
-use std::{path::Path, sync::Mutex};
+use std::{
+    hash::{BuildHasher, RandomState},
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
 
 type Reply = Result<Value, String>;
 const INVALID: &str = "Unexpected Isocast response. Refresh the native controls.";
 const STATUS: &[&str] = &["stream", "status", "--canvas", "main"];
 static CHANGE: Mutex<()> = Mutex::new(());
+static ENDPOINTS: OnceLock<RandomState> = OnceLock::new();
 
 pub fn run(exe: &Path, action: &str, input: &Value) -> Reply {
     // Don't queue commands that could go stale while a start is pending.
     let _lock = match action {
-        "stream_status" | "scenes" | "replay_status" => None,
+        "stream_status" | "stream_stop" | "scenes" | "replay_status" => None,
         _ => Some(
             CHANGE
                 .try_lock()
@@ -32,7 +37,8 @@ pub fn run(exe: &Path, action: &str, input: &Value) -> Reply {
             }
             _ => "Open Isocast and check the current scene collection.",
         };
-        let (data, success) = native::invoke(cmd, 30).map_err(|_| advice)?;
+        let timeout = if args == STATUS { 5 } else { 30 };
+        let (data, success) = native::invoke(cmd, timeout).map_err(|_| advice)?;
         // Isocast stream commands return nonzero if ANY destination failed,
         // including when our chosen target succeeded and another one failed.
         let has_stream_status = args[0] == "stream" && data["state"].is_string();
@@ -93,8 +99,15 @@ fn destination(d: &Value) -> Reply {
             .as_str()
             .is_some_and(|s| s.starts_with("rtmp://") || s.starts_with("rtmps://"))
         && matches!(state, "offline" | "failed");
-    let mut result =
-        json!({"id":id,"name":name,"state":state,"enabled":enabled,"key_set":key,"ready":ready});
+    // Only compare endpoints across snapshots in one Cueframe process. The
+    // actual channel behind a service key is not exposed by Isocast.
+    let route = ENDPOINTS.get_or_init(RandomState::new).hash_one((
+        name,
+        id,
+        d["server"].as_str().unwrap_or(""),
+    ));
+    let mut result = json!({"id":id,"name":name,"state":state,"enabled":enabled,"key_set":key,"ready":ready,
+            "endpoint":format!("{route:016x}"), "bitrate_warning":d["bitrate_warning"].is_string()});
     for field in [
         "video_kbps",
         "total_kbps",
@@ -102,6 +115,9 @@ fn destination(d: &Value) -> Reply {
         "outage_frames",
         "reconnects",
         "elapsed_seconds",
+        "audio_dropouts",
+        "congestion",
+        "outage_seconds",
     ] {
         result[field] = if d[field].is_number() {
             d[field].clone()
@@ -196,6 +212,13 @@ fn dispatch(action: &str, input: &Value, mut call: impl FnMut(&[&str]) -> Reply)
                 return Err("The service changed. Check the destination again.".into());
             }
             let start = action == "stream_start";
+            if start
+                && input
+                    .get("endpoint")
+                    .is_some_and(|key| key != &d["endpoint"])
+            {
+                return Err("The destination server changed. Refresh the desk and confirm the channel again.".into());
+            }
             if start && d["ready"] != true {
                 return Err("Check the destination, stream key and status in Isocast.".into());
             }
@@ -347,6 +370,24 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn changing_a_server_invalidates_a_pending_start() {
+        let old = state("offline");
+        let prev = destination(&old).unwrap();
+        assert_eq!(prev["endpoint"], destination(&old).unwrap()["endpoint"]);
+        let mut next = old.clone();
+        next["server"] = json!("rtmps://other.invalid/secret");
+        let input =
+            json!({"id":"main","name":"YouTube","confirm":true,"endpoint":prev["endpoint"]});
+        let err = dispatch("stream_start", &input, |args| {
+            assert_eq!(args, STATUS);
+            Ok(next.clone())
+        })
+        .unwrap_err();
+        assert!(err.contains("server changed"));
+        assert!(!err.contains("secret"));
     }
 
     #[test]

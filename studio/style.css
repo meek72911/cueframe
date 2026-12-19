@@ -858,3 +858,107 @@ video {
     padding: 8px 9px;
   }
 }
+.markerRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+.markerRow input[type='text'] {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+}
+.markerRow button {
+  padding: 7px;
+}
+#markerList {
+  max-height: 180px;
+  overflow: auto;
+}
+#quickMark {
+  color: var(--lime);
+  padding: 6px 9px;
+  white-space: nowrap;
+}
+#deskHealth.warn,
+#recHint.warn {
+  color: #ffad92;
+}
+.target strong {
+  overflow-wrap: anywhere;
+}
+#takeInfo {
+  font-size: 13px;
+  color: var(--lime);
+}
+#reportFile {
+  display: block;
+  max-width: 100%;
+  padding-block: 10px;
+}
+#reportFile::file-selector-button {
+  background: var(--lime);
+  color: #18230d;
+  font-weight: 600;
+  border-radius: 7px;
+  padding: 9px 13px;
+  cursor: pointer;
+  border: 0;
+  margin-right: 10px;
+}
+#advice {
+  margin-top: 12px;
+  max-height: 40vh;
+  overflow: auto;
+}
+#advice strong {
+  color: var(--lime);
+}
+#advice p {
+  padding-top: 8px;
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+}
+#modal {
+  max-height: 90dvh;
+  overflow-y: auto;
+}
+#modal:has(#nativeVideo),
+#modal:has(#take) {
+  width: min(92vw, 720px);
+  max-width: 92vw;
+}
+@media (max-width: 520px) {
+  .transport {
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+  #quickMark {
+    font-size: 12px;
+  }
+  .transport .bare {
+    font-size: 12px;
+  }
+}
+#finishBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  z-index: 5;
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(92vw, 480px);
+  border: 1px solid #94535b;
+  border-radius: 14px;
+  background: #25191e;
+  box-shadow: 0 7px 24px #0008;
+  padding: 12px 14px;
+  font-weight: 600;
+}
+#finishBar button {
+  white-space: nowrap;
+}

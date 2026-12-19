@@ -13,7 +13,7 @@ use tiny_http::{Header, Request, Response};
 pub struct Engine {
     pub exe: PathBuf,
     pub folder: PathBuf,
-    working: AtomicBool,
+    working: [AtomicBool; 4],
     pub playback: crate::playback::Playback,
 }
 impl Engine {
@@ -21,7 +21,7 @@ impl Engine {
         Self {
             exe,
             folder,
-            working: AtomicBool::new(false),
+            working: std::array::from_fn(|_| AtomicBool::new(false)),
             playback: Default::default(),
         }
     }
@@ -44,7 +44,7 @@ impl Engine {
         Some(Self::new(exe, folder))
     }
     pub fn busy(&self) -> bool {
-        self.working.load(Ordering::Acquire)
+        self.working.iter().any(|v| v.load(Ordering::Acquire))
     }
     fn call(&self, route: &str, v: &Value) -> Result<Value, String> {
         if !v.is_object() {
@@ -52,6 +52,9 @@ impl Engine {
         }
         let act = route.strip_prefix("native/").ok_or("Unknown operation.")?;
         match act {
+            "review" => crate::report::summary(v)
+                .map(|summary| json!({"summary":summary}))
+                .ok_or_else(|| "Choose a complete Cueframe or Isocast check report.".to_string()),
             "open" => {
                 let program = self.exe.with_file_name("isocast-ui.exe");
                 if !program.is_file() {
@@ -102,7 +105,8 @@ impl Engine {
                 }
                 Ok(preset)
             }
-            "devices" | "windows" | "doctor" | "check" | "preset" | "status" | "validate" => {
+            "finish_take" | "devices" | "windows" | "doctor" | "check" | "preset" | "status"
+            | "validate" => {
                 let result = native::run(&self.exe, &self.folder, act, v)?;
                 if act == "check" {
                     self.playback.update(&self.folder, &result)
@@ -117,15 +121,32 @@ impl Engine {
         }
     }
     pub fn handle(self: std::sync::Arc<Self>, mut req: Request, route: String) {
-        if self.working.swap(true, Ordering::AcqRel) {
+        // Never queue an end-stream request behind a private take, a slow
+        // device scan or an in-flight status poll. Bound each group independently.
+        let slot = match route.as_str() {
+            "native/finish_take" => 3,
+            "native/stream_stop" => 2,
+            "native/stream_status" => 1,
+            _ => 0,
+        };
+        if self.working[slot].swap(true, Ordering::AcqRel) {
             respond(req, Err("Wait for the current action to finish.".into()));
             return;
         }
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let result = if req.body_length().is_some_and(|n| n <= 32768)
-                && req.as_reader().take(32769).read_to_end(&mut bytes).is_ok()
-                && bytes.len() <= 32768
+            let cap = if route == "native/review" {
+                2 * 1024 * 1024
+            } else {
+                32768
+            };
+            let result = if req.body_length().is_some_and(|n| n <= cap)
+                && req
+                    .as_reader()
+                    .take(cap as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .is_ok()
+                && bytes.len() <= cap
             {
                 serde_json::from_slice(&bytes)
                     .map_err(|_| "Invalid request.".into())
@@ -133,7 +154,7 @@ impl Engine {
             } else {
                 Err("Request too large or incomplete.".into())
             };
-            self.working.store(false, Ordering::Release);
+            self.working[slot].store(false, Ordering::Release);
             respond(req, result);
         });
     }

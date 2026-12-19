@@ -407,18 +407,6 @@ pub(crate) fn invoke(mut cmd: Command, timeout: u64) -> Result<(Value, bool), St
     thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stderr.by_ref().take(65536).read_to_end(&mut bytes);
-        // Only the integration test binary can expose diagnostics from
-        // the isolated, generated colour-bar probe. Never log real inputs.
-        #[cfg(test)]
-        if std::env::var("CUEFRAME_PATTERN_DIAGNOSTICS").as_deref() == Ok("1")
-            && std::env::var("ISOCAST_TEST_RECORD").as_deref() == Ok("1")
-            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-        {
-            eprintln!(
-                "Synthetic engine probe: {}",
-                String::from_utf8_lossy(&bytes)
-            );
-        }
         let _ = hint_tx.send(guidance(&String::from_utf8_lossy(&bytes)));
         let _ = std::io::copy(&mut stderr, &mut std::io::sink());
     });
@@ -707,6 +695,10 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
 /// 'doctor' and 'status' inspect the regular local daemon. A private capture
 /// runs independently, so these GPU details cannot be attributed to its files.
 pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
+    #[cfg(windows)]
+    if action == "finish_take" {
+        return owned::end(selector(options, "request_id")?);
+    }
     let mut cmd = command(exe)?;
     match action {
         "devices" | "windows" | "status" | "doctor" => {
@@ -779,8 +771,16 @@ pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
             }
             #[cfg(windows)]
             {
-                let (report, success, route) = owned::record(exe, &temp.0, &root, seconds as u64)?;
-                let mut result = summarize(&report, &root, success, seconds as u64, &plan)?;
+                let (report, success, route, early) = owned::record(
+                    exe,
+                    &temp.0,
+                    &root,
+                    seconds as u64,
+                    selector(options, "request_id")?,
+                )?;
+                let expected = if early { 0 } else { seconds as u64 };
+                let mut result = summarize(&report, &root, success, expected, &plan)?;
+                result["stopped_by_user"] = json!(early);
                 result["recording_gpu"] = route;
                 Ok(result)
             }

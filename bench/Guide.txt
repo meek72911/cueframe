@@ -1,3 +1,17 @@
+Check Windows recording without sharing your screen
+
+Extract the full ZIP and double-click Check-Windows.cmd. It asks the bundled
+engine to record ten seconds of a silent 720p pattern. It uses no desktop,
+camera, microphone or public broadcast. Only this test's launcher is closed.
+If Windows blocks scripts, keep the policy unchanged. Use the test pattern
+in Cueframe instead.
+
+Find Result.txt in the new Videos\Cueframe\Check-... folder. The helper
+checks the frame counts, report, file size and MP4 header. Open the MP4
+inside that folder to confirm smooth playback. Result.txt contains no file
+paths. Keep the full JSON report private because it can contain local paths.
+A clean test does not prove that game capture, sound or streaming works.
+
 Compare the same game on the same PC
 
 1. Plug in the laptop. Use one repeatable game sequence, graphics preset, FPS

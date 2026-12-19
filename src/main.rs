@@ -22,12 +22,24 @@ fn page(relay: bool, engine: bool) -> String {
         .replace("/* ART */", include_str!("../studio/art.js"))
         .replace("/* APP */", include_str!("../studio/app.js"))
         .replace(
+            "/* REVIEW */",
+            if engine {
+                include_str!("../studio/review.js")
+            } else {
+                ""
+            },
+        )
+        .replace(
             "/* NATIVE */",
             if engine {
                 include_str!("../studio/native.js")
             } else {
                 ""
             },
+        )
+        .replace(
+            "/* OWNED */ false",
+            if cfg!(windows) { "true" } else { "false" },
         )
         .replace("/* RELAY */false", if relay { "true" } else { "false" })
 }
@@ -281,5 +293,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )
         }
         _ => Err("See README.md for Cueframe commands.".into()),
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::page;
+    #[test]
+    fn desktop_features_only_appear_with_the_backend() {
+        let windows = page(false, true);
+        assert!(windows.contains("const canFinish = ") && !windows.contains("/* OWNED */"));
+        assert!(windows.contains(&format!("const canFinish = {};", cfg!(windows))));
+        assert!(windows.contains("Read a report"));
+        assert!(!page(false, false).contains("Read a report"));
+        assert!(page(true, false).contains("const relayEnabled = true;"));
     }
 }

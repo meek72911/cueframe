@@ -38,7 +38,9 @@
  <main id="livePanel" class="engine" hidden>
  <div class="top"><h1>Live desk</h1><div class="grow"></div><button id="openNative">Open Isocast</button><button class="accent" id="loadLive">Refresh desk</button></div>
  <section class="check"><div class="pulse">${icon('wave')}</div><div><h2>Control the Isocast program</h2><p>Open Isocast to preview your picture, mix your audio and connect a destination. Quick studio stays private.</p></div></section>
- <div class="nativeGrid"><section class="panel"><h2>Destinations</h2><p>Refresh to see your current main stream. Each service starts separately.</p><div id="targets" class="stack">No status loaded.</div></section>
+ <div class="nativeGrid"><section class="panel"><h2>Destinations</h2><p>Each service starts separately. Closing this page leaves a stream running.</p>
+ <label class="switch"><input type="checkbox" checked id="follow">Update every 5 seconds while live</label>
+ <p id="deskHealth" role="status">Refresh the desk to check connections.</p><div id="targets" class="stack">No status loaded.</div></section>
  <section class="panel"><h2>On air scenes</h2><p>Switch what your viewers see on the main output.</p>
  <select aria-label="Scene transition" id="transition"><option value="cut">Instant cut</option><option value="fade">Short fade</option></select><div class="actions" id="cuts"></div>
  <hr><h2>Highlights</h2><p id="buffer">Turn on replay to keep the last moments in memory.</p>
@@ -53,16 +55,35 @@
     type = 'pattern',
     devices = { cameras: [], microphones: [], displays: [], windows: [] },
     running = false,
-    live = false;
+    live = false,
+    uncertain = false,
+    polling = false,
+    revision = 0,
+    snapshot = 0,
+    startingTarget = null;
+  const stopping = new Set();
+
   function msg(t) {
     $(tab === 'live' ? 'liveMessage' : 'nativeMessage').textContent = t;
   }
   function nav(k) {
-    if (loading || tab === k) return;
+    if (loading || tab === k || stopping.size || startingTarget) return;
     if (tab === 'quick' && !studio.reserve()) {
       note('Finish recording and disconnect all sources before opening the native controls.');
       return;
     }
+    if (k === 'quick' && live) {
+      alert('Check Live desk and stop your broadcast before starting a separate preview.');
+      return;
+    }
+    if (
+      k === 'quick' &&
+      uncertain &&
+      !confirm(
+        'Stream status is unknown. Check Isocast before using other devices. Return to Quick studio?',
+      )
+    )
+      return;
     if (k === 'quick') studio.release();
     tab = k;
     for (const t of ['quick', 'native', 'live']) {
@@ -71,6 +92,7 @@
     }
     for (const id of ['record', 'library', 'help']) $(id).hidden = k !== 'quick';
     if (tab === 'native') layout();
+    if (tab === 'live' && (snapshot || uncertain)) refreshHealth();
   }
   for (const t of ['quick', 'native', 'live']) $(t + 'Tab').onclick = () => nav(t);
   document.addEventListener(
@@ -92,20 +114,24 @@
     return body;
   }
   async function task(title, fn) {
-    if (loading) return;
+    if (loading || stopping.size || startingTarget) return;
     loading = true;
     const panel = $(tab + 'Panel');
-    panel.inert = true;
+    panel.setAttribute('aria-busy', 'true');
+    // Keep stop controls reachable even if a different process is slow.
+    if (tab === 'live') {
+      $('livePanel')
+        .querySelectorAll('button:not(.stop):not(#openNative)')
+        .forEach((b) => (b.inert = true));
+    } else panel.inert = true;
     for (const b of $('tabs').children) b.disabled = true;
     if (tab === 'native') $('nativeHeading').textContent = title;
     msg(title + '…');
-    $(tab + 'Panel')
-      .querySelector('[role=status]')
-      .scrollIntoView({ block: 'nearest' });
+    if (tab === 'native') $('nativeMessage').scrollIntoView({ block: 'nearest' });
     try {
       await fn();
     } catch (e) {
-      $('nativeHeading').textContent = 'Check the setup';
+      if (tab === 'native') $('nativeHeading').textContent = 'Check the setup';
       msg(
         e.message === 'Failed to fetch'
           ? 'Local connection lost. Reopen Cueframe and verify the program in Isocast.'
@@ -113,6 +139,11 @@
       );
     } finally {
       panel.inert = false;
+      if (!stopping.size && !startingTarget) panel.removeAttribute('aria-busy');
+      if (tab === 'live')
+        $('livePanel')
+          .querySelectorAll('button[inert]')
+          .forEach((b) => (b.inert = false));
       loading = false;
       for (const b of $('tabs').children) b.disabled = false;
     }
@@ -123,12 +154,34 @@
     b.onclick = fn;
     return b;
   }
+  // Retain explicit selections across scans and source-tab changes. A reused
+  // window handle with a different title does not identify the same window.
+  const saved = new Map();
+  const choiceKey = (id) => (id === 'picture' ? 'picture-' + type : id);
+  function remember(el) {
+    const option = el.selectedOptions[0];
+    if (option && !option.disabled) saved.set(choiceKey(el.id), [option.text, option.value]);
+  }
   function choices(id, items) {
     const el = $(id),
-      prev = el.value;
+      prev = saved.get(choiceKey(id));
     el.replaceChildren();
     for (const [label, value] of items) el.add(new Option(label, value));
-    if (items.some((row) => row[1] === prev)) el.value = prev;
+    if (prev && prev[1] && !items.some(([label, value]) => value === prev[1] && label === prev[0])) {
+      const option = new Option('Unavailable • ' + prev[0], '');
+      option.disabled = true;
+      el.add(option, 0);
+      el.selectedIndex = 0;
+    } else {
+      if (prev && items.some((row) => row[1] === prev[1])) el.value = prev[1];
+      if (el.value) remember(el);
+    }
+  }
+  function unavailable() {
+    const source = ['card', 'window'].includes(type) && !$('picture').value;
+    return (
+      source || ['picture', 'face', 'voiceIn', 'gameIn'].some((id) => $(id).selectedOptions[0]?.disabled)
+    );
   }
   const kinds = {
     pattern: [
@@ -154,8 +207,8 @@
   };
   for (const [k, [name, ico]] of Object.entries(kinds)) {
     const b = button(name, () => {
+      if (type === k) return;
       type = k;
-      $('picture').replaceChildren();
       sources();
     });
     b.dataset.source = k;
@@ -173,6 +226,8 @@
         : type === 'screen'
           ? [['Main display', ''], ...list('displays')]
           : list('cameras');
+    if (['card', 'window'].includes(type) && options.length > 1)
+      options.unshift(['Choose a source…', '']);
     choices(
       'picture',
       options.length
@@ -200,16 +255,23 @@
       $('height').value +
       'p  ·  30 fps  ·  ' +
       ($('separate').checked ? (cam ? '3 files' : '2 files') : '1 file');
-    $('runNative').disabled = ['card', 'window'].includes(type) && !$('picture').value;
+    const missing = unavailable();
+    for (const id of ['runNative', 'saveSetup', 'useSetup', 'validate']) $(id).disabled = missing;
+    $('recHint').classList.toggle('warn', missing);
     $('runNative').textContent = 'Record ' + $('duration').value + 's privately';
-    $('recHint').textContent =
-      'Fixed time recording. It stops automatically after ' +
-      $('duration').value +
-      ' seconds. Keep this window open.';
+    $('recHint').textContent = missing
+      ? 'A source is missing. Refresh the list and select the device or window you want.'
+      : 'The recording stops automatically after ' +
+        $('duration').value +
+        ' seconds. Keep this window open.';
   }
-  $('nativePanel').oninput = layout;
+  $('nativePanel').oninput = (e) => {
+    if (['picture', 'face', 'voiceIn', 'gameIn'].includes(e.target.id)) remember(e.target);
+    layout();
+  };
   sources();
   function settings() {
+    if (unavailable()) throw Error('A selected source is missing. Refresh the list and pick a source.');
     const v = $('voiceIn').value,
       g = $('gameIn').value,
       main = $('picture').value;
@@ -301,7 +363,7 @@
       result('Setup saved', r.path);
     });
   $('useSetup').onclick = () => {
-    if (live) {
+    if (live || uncertain) {
       alert('Stop the broadcast and refresh the desk before switching the collection.');
       return;
     }
@@ -318,8 +380,15 @@
         );
       });
   };
+  const canFinish = /* OWNED */ false;
+  const finishBar = document.createElement('div');
+  finishBar.id = 'finishBar';
+  finishBar.hidden = true;
+  finishBar.innerHTML =
+    '<span id="privateElapsed" aria-live="off">Opening private recorder…</span><button class="record stop" id="endPrivate">Stop and save</button>';
+  document.body.append(finishBar);
   $('runNative').onclick = () => {
-    if (live) {
+    if (live || uncertain) {
       alert(
         'An active destination was detected. Refresh Live desk and stop broadcasting before a private check.',
       );
@@ -338,7 +407,7 @@
           $('duration').value +
           ' seconds?\nAudio • ' +
           (audio.join(' + ') || 'Off') +
-          '\nThis timed recording runs to the end, even if you close the window.',
+          '\nThis is a private take. Closing the window does not stop it.',
       )
     )
       return;
@@ -346,8 +415,33 @@
       const opts = settings(),
         start = performance.now();
       running = true;
+      let ending = false;
+      if (canFinish) {
+        opts.request_id = crypto.randomUUID();
+        $('privateElapsed').textContent = 'Opening private recorder…';
+        const finish = $('endPrivate');
+        finishBar.hidden = false;
+        finish.textContent = 'Stop and save';
+        finish.disabled = false;
+        finish.onclick = async () => {
+          finish.disabled = true;
+          ending = true;
+          try {
+            await call('finish_take', { request_id: opts.request_id });
+            if (running) finish.textContent = 'Saving…';
+          } catch {
+            ending = false;
+            finish.disabled = false;
+            finish.textContent = 'Retry stop';
+          }
+        };
+      }
       const timer = setInterval(() => {
         const elapsed = Math.floor((performance.now() - start) / 1000);
+        if (canFinish)
+          $('privateElapsed').textContent = ending
+            ? 'Finishing the recording…'
+            : 'Private take · ' + elapsed + 's since launch';
         msg(
           'Requested ' +
             opts.duration_seconds +
@@ -358,6 +452,18 @@
       }, 500);
       try {
         const r = await call('check', opts);
+        const route = r.recording_gpu;
+        const routeText = route
+          ? [
+              route.graphics_adapter && 'Graphics • ' + route.graphics_adapter,
+              route.render_adapter && 'Rendering • ' + route.render_adapter,
+              ...(route.encoders || []).map(
+                (e) => 'Encoder • ' + e.provider + (e.adapter ? ' on ' + e.adapter : ''),
+              ),
+            ]
+              .filter(Boolean)
+              .join('  /  ')
+          : '';
         const playable = r.files.findIndex((f) => f.exists && f.source === 'program');
         const idx = playable < 0 ? r.files.findIndex((f) => f.exists) : playable;
         $('playNative').hidden = idx < 0;
@@ -368,87 +474,235 @@
           );
           $('nativeVideo').src = './play/' + idx;
         };
+        window.dispatchEvent(new CustomEvent('cueframe:recorded', { detail: r }));
+        const count = (n) => (r.metrics_incomplete ? (n > 0 ? 'at least ' + n : 'unknown') : n);
         result(
-          r.ok ? 'Recording saved' : 'Review your recording',
-          r.duration_seconds.toFixed(1) +
-            's • ' +
-            r.dropped_frames +
+          r.ok ? (r.stopped_by_user ? 'Stopped and saved' : 'Recording saved') : 'Review your recording',
+          (r.metrics_incomplete ? 'Partial metrics • ' : '') +
+            (r.duration_seconds > 0 ? r.duration_seconds.toFixed(1) + 's' : 'Duration unknown') +
+            ' • ' +
+            count(r.dropped_frames) +
             ' missed frames across outputs • ' +
-            r.audio_dropouts +
-            ' audio gaps\n' +
+            count(r.audio_dropouts) +
+            ' audio gaps • ' +
+            count(r.audio_stops) +
+            (r.audio_stops === 1 ? ' audio stop\n' : ' audio stops\n') +
             r.files
               .map(
                 (f) =>
                   f.source +
                   ' • ' +
-                  f.frames +
+                  count(f.frames) +
                   ' frames • ' +
-                  f.audio_tracks +
+                  count(f.audio_tracks) +
                   ' audio tracks' +
                   (!f.exists ? ' • missing file' : ''),
               )
               .join('\n') +
             '\n' +
+            (routeText ? routeText + '\n' : '') +
             r.tips.join(' ') +
             '\n' +
-            r.folder,
+            (r.report_path || r.folder),
         );
       } finally {
         clearInterval(timer);
+        finishBar.hidden = true;
+        $('endPrivate').onclick = null;
         running = false;
       }
     });
   };
+  const onAir = (d) => ['live', 'connecting', 'reconnecting'].includes(d.state);
+  const stale = () => snapshot && Date.now() - snapshot > (live ? 15000 : 60000);
+  function health() {
+    const stamp = snapshot ? 'Last checked ' + new Date(snapshot).toLocaleTimeString() + '. ' : '';
+    const status = $('deskHealth');
+    status.textContent =
+      stamp +
+      (uncertain
+        ? 'Status unknown. Your stream may still be live. Verify it in Isocast.'
+        : startingTarget
+          ? 'Connecting. Verify the stream in Isocast before closing.'
+          : stale()
+            ? 'Reading is old. Refresh before taking action.'
+            : live
+              ? 'Streaming or connecting. Stop each destination before closing.'
+              : snapshot
+                ? 'No active main stream at that time.'
+                : 'Refresh to check the main stream.');
+    status.classList.toggle('warn', !!(uncertain || stale() || startingTarget));
+    $('liveTab').classList.toggle('onAir', !!(live || uncertain || startingTarget));
+    $('liveTab').textContent = uncertain
+      ? 'Live desk • Check'
+      : live || startingTarget
+        ? 'Live desk • On air'
+        : 'Live desk';
+    for (const b of $('targets').querySelectorAll('button[data-start]')) {
+      b.disabled =
+        b.dataset.start !== 'ready' || !!(uncertain || stale() || startingTarget || stopping.size);
+    }
+  }
+  function unknown() {
+    uncertain = true;
+    health();
+  }
   function destinations(data) {
     const parent = $('targets');
-    parent.replaceChildren();
-    live = false;
-    for (const d of data.destinations) {
-      const on = ['live', 'connecting', 'reconnecting'].includes(d.state);
-      live = live || on;
-      const el = document.createElement('div');
-      el.className = 'target';
-      const title = document.createElement('strong');
+    const rows = data.destinations;
+    snapshot = Date.now();
+    uncertain = false;
+    live = rows.some(onAir);
+    // Keep a focused stop button mounted between background readings.
+    if (!rows.length) parent.textContent = 'Add a destination in Isocast, then refresh.';
+    else if (!parent.children.length) parent.replaceChildren();
+    const old = new Set(parent.children);
+    for (const d of rows) {
+      const on = onAir(d);
+      let el = [...old].find((row) => row.dataset.id === d.id);
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'target';
+        el.dataset.id = d.id;
+        el.append(
+          document.createElement('strong'),
+          document.createElement('p'),
+          document.createElement('button'),
+        );
+        parent.append(el);
+      }
+      old.delete(el);
+      const [title, line, b] = el.children;
       title.textContent = d.name + ' / ' + d.id + '  •  ' + d.state;
-      const line = document.createElement('p');
+      const seconds = Math.floor(d.elapsed_seconds);
+      const time = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
       line.textContent = on
-        ? Math.round(d.total_kbps) +
-          ' kbps  ·  ' +
-          d.dropped_frames +
-          ' dropped  ·  ' +
-          d.reconnects +
-          ' reconnects'
+        ? [
+            time,
+            Math.round(d.total_kbps) + ' kbps',
+            d.dropped_frames + ' dropped',
+            d.reconnects + ' reconnects',
+            d.outage_frames ? d.outage_frames + ' lost offline' : '',
+            d.audio_dropouts ? d.audio_dropouts + ' audio gaps' : '',
+            d.congestion >= 0.7 ? 'Network backing up' : '',
+            d.bitrate_warning ? 'Bitrate above target' : '',
+          ]
+            .filter(Boolean)
+            .join('  ·  ')
         : d.ready
-          ? 'Configured. Check your program in Isocast first.'
-          : 'Check the destination and stream key in Isocast.';
-      const b = button(on ? 'Stop stream' : 'Go live', () => {
-        if (
-          !confirm(
-            (on ? 'Stop streaming to ' : 'Broadcast your current Isocast program to ') +
-              d.name +
-              ' (' +
-              d.id +
-              ')?' +
-              (on
-                ? ''
-                : '\nCheck the picture, sound and channel in Isocast first. This can make your stream public.'),
-          )
-        )
-          return;
-        task('Checking destination', async () => {
-          destinations(
-            await call(on ? 'stream_stop' : 'stream_start', { id: d.id, name: d.name, confirm: true }),
-          );
-          msg('Check the updated destination status. Refresh for the latest counters.');
-        });
-      });
-      b.disabled = !on && !d.ready;
+          ? 'Check the linked channel in Isocast first.'
+          : !d.enabled
+            ? 'Disabled in Isocast.'
+            : 'Check your destination and stream key in Isocast.';
+      if (on) delete b.dataset.start;
+      else b.dataset.start = d.ready ? 'ready' : 'blocked';
+      b.textContent = on ? (stopping.has(d.id) ? 'Stopping…' : 'Stop stream') : 'Go live';
       b.className = on ? 'record stop' : 'accent';
-      el.append(title, line, b);
-      parent.append(el);
+      if (on) b.inert = false;
+      b.disabled = stopping.has(d.id);
+      b.onclick = () => streamAction(d, on);
     }
-    if (!parent.children.length) parent.textContent = 'Add a destination in Isocast, then refresh.';
-    $('liveTab').classList.toggle('onAir', live);
+    for (const el of old) el.remove();
+    health();
+  }
+  async function refreshHealth() {
+    if (polling || stopping.size || startingTarget) return;
+    polling = true;
+    const epoch = revision;
+    try {
+      const data = await call('stream_status');
+      if (epoch === revision) destinations(data);
+    } catch {
+      if (epoch === revision) unknown();
+    } finally {
+      polling = false;
+    }
+  }
+  let nextPoll = 0;
+  function tick() {
+    if (tab !== 'live' || document.hidden || loading || stopping.size || startingTarget) return;
+    if (stale()) health();
+    if ((live || uncertain) && $('follow').checked && Date.now() >= nextPoll) {
+      nextPoll = Date.now() + 5000;
+      refreshHealth();
+    }
+  }
+  setInterval(tick, 1000);
+  $('follow').onchange = () => {
+    nextPoll = 0;
+    tick();
+  };
+  document.addEventListener('visibilitychange', () => {
+    nextPoll = 0;
+    tick();
+  });
+  async function streamAction(d, stop) {
+    if (stopping.has(d.id)) return;
+    if (!stop && (loading || stopping.size || uncertain || stale() || startingTarget)) {
+      health();
+      return;
+    }
+    const name = d.name + ' (' + d.id + ')';
+    const question = stop
+      ? 'Stop only ' + name + ' on the main canvas?'
+      : 'Broadcast the current Isocast program to ' +
+        name +
+        ' on the main canvas?\nIsocast does not share the channel name with this desk. Confirm the linked channel and check your picture and sound first. Your stream may become public.';
+    if (!confirm(question)) return;
+    const epoch = ++revision;
+    const target = [...$('targets').children]
+      .find((row) => row.dataset.id === d.id)
+      ?.querySelector('button');
+    if (stop) {
+      stopping.add(d.id);
+      if (target) {
+        target.disabled = true;
+        target.textContent = 'Stopping…';
+      }
+    } else {
+      startingTarget = d.id;
+      if (target) {
+        delete target.dataset.start;
+        target.className = 'record stop';
+        target.textContent = 'Stop stream';
+        target.onclick = () => streamAction(d, true);
+      }
+    }
+    $('livePanel').setAttribute('aria-busy', 'true');
+    $('liveMessage').textContent = (stop ? 'Stopping ' : 'Starting ') + name + '…';
+    health();
+    try {
+      const data = await call(stop ? 'stream_stop' : 'stream_start', {
+        id: d.id,
+        name: d.name,
+        endpoint: d.endpoint,
+        confirm: true,
+      });
+      if (epoch === revision) {
+        destinations(data);
+        $('liveMessage').textContent =
+          (stop ? 'Stopped ' : 'Started ') + name + '. Check all active destinations before closing.';
+      }
+    } catch (e) {
+      if (epoch === revision) {
+        // A failed response does not prove the service stayed offline.
+        // Keep Stop accessible but require a fresh reading before another start.
+        if (target) {
+          target.disabled = false;
+          target.textContent = 'Stop stream';
+        }
+        unknown();
+        $('liveMessage').textContent = e.message + ' Verify the stream directly in Isocast now.';
+      }
+    } finally {
+      if (stop) stopping.delete(d.id);
+      else startingTarget = null;
+      if (!startingTarget && !stopping.size) {
+        if (!loading) $('livePanel').removeAttribute('aria-busy');
+        if (epoch !== revision) refreshHealth();
+      }
+      health();
+    }
   }
   async function scenes() {
     const s = await call('scenes'),
@@ -484,21 +738,25 @@
       });
     };
   }
-  $('openNative').onclick = () =>
-    task('Opening Isocast', async () => {
+  $('openNative').onclick = async () => {
+    try {
       await call('open');
-      msg('Review the program in Isocast. Return here and refresh the desk.');
-    });
+      msg('Check the program and destination in Isocast, then refresh.');
+    } catch (e) {
+      msg(e.message + ' Open Isocast directly if needed.');
+    }
+  };
   $('loadLive').onclick = () =>
     task('Checking the main engine', async () => {
-      const problems = [];
+      const problems = [],
+        before = revision;
       $('mark').disabled = true;
       $('clip').disabled = true;
       $('roll').disabled = true;
       $('cuts').replaceChildren();
-      $('targets').textContent = 'Status unknown. Check Isocast.';
+
       for (const run of [
-        async () => destinations(await call('stream_status')),
+        refreshHealth,
         scenes,
         async () => replay(await call('replay_status')),
         async () => {
@@ -512,12 +770,10 @@
           problems.push(e.message);
         }
       }
-      msg(
-        'Snapshot at ' +
-          new Date().toLocaleTimeString() +
-          '. Refresh for current readings. ' +
-          [...new Set(problems)].join(' '),
-      );
+      if (before === revision)
+        msg(
+          'Use Refresh desk for current scenes and replay status. ' + [...new Set(problems)].join(' '),
+        );
     });
   $('clip').onclick = () =>
     task('Saving replay', async () => {
@@ -530,7 +786,7 @@
       msg('Marker saved to your current take.');
     });
   window.addEventListener('beforeunload', (e) => {
-    if (running || live) {
+    if (running || live || uncertain || startingTarget || stopping.size) {
       e.preventDefault();
       e.returnValue = true;
     }

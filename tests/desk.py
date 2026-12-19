@@ -40,10 +40,23 @@ def fixture():
         target = dict(id="selected", service="youtube", enabled=True, key_set=True,
                       state="live" if streaming.exists() else "offline", total_kbps=6100,
                       dropped_frames=2, reconnects=1, server="rtmps://private.invalid/local",
-                      last_error="PRIVATE")
+                      last_error="PRIVATE", elapsed_seconds=67.5, audio_dropouts=2)
+        if (base / "reroute").exists():
+            target["server"] = "rtmps://private.invalid/other"
+        if (base / "lost-status").exists():
+            raise RuntimeError("No response")
+        if (base / "bitrate").exists():
+            target["total_kbps"] = 4545
         disabled = dict(target, id="main", enabled=False, state="offline")
         result = dict(target, destinations=[disabled, target])
     elif op[0] == "get":
+        if (base / "slow-refresh").exists():
+            import time
+            end = time.monotonic() + 3
+            while streaming.exists() and time.monotonic() < end:
+                time.sleep(0.05)
+            if not streaming.exists():
+                (base / "stopped-while-busy").touch()
         result = dict(setup=dict(scenes=[dict(id="game", name="Game"),
                                         dict(id="camera", name="Facecam")],
                                  stream=dict(server="PRIVATE")))
@@ -79,6 +92,10 @@ def fixture():
                       cameras=[dict(id="card", name="Capture card"), dict(id="cam", name="Camera")],
                       microphones=[dict(id="headset", name="Headset"), dict(id="card-in", name="HDMI")],
                       windows=[dict(id=45, title="Mirror", app="Phone", bundle_id="C:/Tools/mirror.exe")])
+        if (base / "lost-card").exists():
+            result["cameras"].pop(0)
+        if (base / "new-window").exists():
+            result["windows"][0]["title"] = "Different document"
         if (base / "ambiguous").exists():
             result["windows"].append(dict(result["windows"][0], id=46, title="Mirror – Other phone"))
     elif op[0] in ("setup", "record"):
@@ -93,7 +110,8 @@ def fixture():
         else:
             assert op[2:5] == ["--seconds", "10", "--folder"]
             (base / "plan").write_text(json.dumps(setup))
-            folder = Path(op[5]) / "Test project"
+            partial = (base / "partial").exists()
+            folder = Path(op[5]) / ("Partial" if partial else "Test project")
             folder.mkdir()
             files = []
             for src in ("program", "main-video", "facecam"):
@@ -102,6 +120,9 @@ def fixture():
                 files.append(dict(path=str(path), frames=300, source=src, audio=["voice", "game"],
                                   dropped_frames=0, audio_dropouts=0))
             result = dict(folder=str(folder), duration_seconds=10, errors=[], warnings=[], files=files)
+            if partial:
+                del files[0]["dropped_frames"]
+                files[0]["audio_stops"] = [dict(source="voice")]
     elif op[:2] == ["collection", "import"]:
         assert "--switch" in op and "stream" not in json.loads(Path(op[2]).read_text())
         result = dict(switched=True)
@@ -127,7 +148,7 @@ def review(page, base):
 
     def click(selector):
         page.click(selector)
-        page.locator("main[inert]").wait_for(state="detached")
+        page.locator("main[aria-busy=true]").wait_for(state="detached")
 
     page.on("dialog", answer)
     click("#nativeTab")
@@ -141,6 +162,13 @@ def review(page, base):
     expect(page.locator("#runNative")).to_be_disabled()
     click("#findWindows")
     expect(page.locator("#nativeHeading")).to_have_text("Windows found")
+    expect(page.locator("#picture")).to_have_value("45")
+    (base / "new-window").touch()
+    click("#findWindows")
+    expect(page.locator("#runNative")).to_be_disabled()
+    expect(page.locator("#picture option:checked")).to_contain_text("Unavailable")
+    (base / "new-window").unlink()
+    click("#findWindows")
     expect(page.locator("#picture")).to_have_value("45")
     (base / "ambiguous").touch()
     click("#saveSetup")
@@ -156,6 +184,17 @@ def review(page, base):
                        ("gameIn", "card-in"), ("voiceIn", "headset"), ("duration", "10"),
                        ("height", "1080")):
         page.select_option("#" + key, value)
+    (base / "lost-card").touch()
+    click("#scan")
+    expect(page.locator("#picture option:checked")).to_contain_text("Unavailable")
+    expect(page.locator("#runNative")).to_be_disabled()
+    expect(page.locator("#saveSetup")).to_be_disabled()
+    click('[data-source="screen"]')
+    click('[data-source="card"]')
+    expect(page.locator("#runNative")).to_be_disabled()
+    (base / "lost-card").unlink()
+    click("#scan")
+    expect(page.locator("#picture")).to_have_value("card")
     page.check("#separate")
     page.locator("#offset").fill("120")
     expect(page.locator("#camBadge")).to_have_class("tl")
@@ -175,6 +214,12 @@ def review(page, base):
     assert sources["voice"]["audio"]["offset_ms"] == 120
     assert sources["game"]["device"] == "card-in"
     assert sources["game"]["audio_filters"][0]["sidechain_source"] == "voice"
+    (base / "partial").touch()
+    decisions.append(True)
+    click("#runNative")
+    expect(page.locator("#nativeMessage")).to_contain_text("Partial metrics")
+    expect(page.locator("#nativeMessage")).to_contain_text("unknown missed frames")
+    expect(page.locator("#nativeMessage")).to_contain_text("at least 1 audio stop")
     decisions.append(True)
     click("#useSetup")
     expect(page.locator("#nativeHeading")).to_have_text("Collection selected")
@@ -184,6 +229,17 @@ def review(page, base):
     expect(page.locator("#targets button").last).to_be_enabled()
     assert "PRIVATE" not in page.locator("#livePanel").inner_text()
     assert "private.invalid" not in page.locator("#livePanel").inner_text()
+    page.uncheck("#follow")
+    (base / "reroute").touch()
+    decisions.append(True)
+    click("#targets .target:last-child button")
+    expect(page.locator("#deskHealth")).to_contain_text("Status unknown")
+    # A failed start could still have reached Isocast. Only Stop may remain enabled.
+    expect(page.locator("#targets button").last).to_have_text("Stop stream")
+    expect(page.locator("#liveMessage")).to_contain_text("server changed")
+    assert not (base / "streaming").exists()
+    (base / "reroute").unlink()
+    click("#loadLive")
     decisions.extend([False, True])
     click("#targets .target:last-child button")
     assert "YouTube" in prompts[-1] and "selected" in prompts[-1]
@@ -191,6 +247,18 @@ def review(page, base):
     click("#targets .target:last-child button")
     expect(page.locator("#targets")).to_contain_text("6100 kbps")
     assert (base / "streaming").is_file()
+    expect(page.locator("#targets")).to_contain_text("1:07")
+    expect(page.locator("#targets")).to_contain_text("2 audio gaps")
+    (base / "bitrate").touch()
+    page.check("#follow")
+    expect(page.locator("#targets")).to_contain_text("4545 kbps")
+    page.uncheck("#follow")
+    (base / "lost-status").touch()
+    click("#loadLive")
+    expect(page.locator("#deskHealth")).to_contain_text("Status unknown")
+    expect(page.locator("#targets button").last).to_be_enabled()
+    (base / "lost-status").unlink()
+    click("#loadLive")
     page.select_option("#transition", "fade")
     click('#cuts [data-key="camera"]')
     assert (base / "current").read_text() == "camera"
@@ -207,8 +275,13 @@ def review(page, base):
     decisions.append(True)
     click("#roll")
     assert not (base / "replay").exists()
+    (base / "slow-refresh").touch()
+    page.click("#loadLive")
+    expect(page.locator("#livePanel")).to_have_attribute("aria-busy", "true")
+    expect(page.locator("#cuts button")).to_have_count(0)
     decisions.append(True)
     click("#targets .target:last-child button")
+    assert (base / "stopped-while-busy").exists()
     assert not (base / "streaming").exists()
     assert not decisions
     click("#quickTab")

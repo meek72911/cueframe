@@ -98,7 +98,7 @@ function show(title, html) {
 $('help').onclick = () =>
   show(
     'Your first recording',
-    '<ol><li>Choose a screen, capture card or mirrored phone window. Connect a mic and a facecam if you like.</li><li>Select Gameplay to see your picture. Click a corner to move your facecam. Camera shows only your face and mic.</li><li>Run Stream Check, speak and move for 30 seconds, then play it back. Save your take before closing.</li></ol><p>Press 1–4 to switch scenes while this window has focus. Press 4 for a silent break. Press M to mute your mic. A landscape game and a facecam stack in portrait mode. Choose a top or bottom corner to move the camera.</p><p>If you hear speech before the lips move, add a little mic delay and test again.</p><p>Preview does not play your sound back to avoid echo. Use headphones. Keep the studio visible during recording. Short takes stop at 5 minutes or about 200 MB. Only the last take is kept in memory.</p>',
+    '<ol><li>Choose a screen, capture card or mirrored phone window. Connect a mic and a facecam if you like.</li><li>Select Gameplay to see your picture. Click a corner to move your facecam. Camera shows only your face and mic.</li><li>Run Stream Check, speak and move for 30 seconds, then play it back. Save your take before closing.</li></ol><p>Press 1–4 to switch scenes while this window has focus. Press 4 for a silent break. Press M to mute your mic. Press K while recording to mark a moment. Name your highlights in Last take and save the markers beside your video. A landscape game and a facecam stack in portrait mode. Choose a top or bottom corner to move the camera.</p><p>If you hear speech before the lips move, add a little mic delay and test again.</p><p>Preview does not play your sound back to avoid echo. Use headphones. Keep the studio visible during recording. Short takes stop at 5 minutes or about 200 MB. Only the last take is kept in memory.</p>',
   );
 function releaseCards() {
   for (const card of cards) if (card) card.width = card.height = 1;
@@ -163,9 +163,12 @@ $('size').onchange = () => {
   redraw();
   for (const source of [main, cam]) {
     if (source?.key !== 'card' && source?.key !== 'cam') continue;
-    source.stream.getVideoTracks()[0].applyConstraints(deviceResolution()).catch(() => {
-      note('Device resolution stayed unchanged. The studio will scale it to your selected size.');
-    });
+    source.stream
+      .getVideoTracks()[0]
+      .applyConstraints(deviceResolution())
+      .catch(() => {
+        note('Device resolution stayed unchanged. The studio will scale it to your selected size.');
+      });
   }
 };
 $('format').onclick = () => {
@@ -191,6 +194,11 @@ function draw() {
   const w = canvas.width,
     h = canvas.height,
     feed = scene === 1 ? main : scene === 2 ? cam : null;
+  const visible = (source) =>
+    source?.video?.readyState >= 2 &&
+    source.video.videoWidth &&
+    source.video.videoHeight &&
+    !source.videoPaused;
   function fit(v, x, y, bw, bh) {
     const k = Math.min(bw / v.videoWidth, bh / v.videoHeight),
       vw = v.videoWidth * k,
@@ -201,8 +209,8 @@ function draw() {
   if (
     portrait &&
     scene === 1 &&
-    feed?.video?.readyState >= 2 &&
-    cam?.video?.readyState >= 2 &&
+    visible(feed) &&
+    visible(cam) &&
     feed.video.videoWidth > feed.video.videoHeight
   ) {
     const vh = (w * feed.video.videoHeight) / feed.video.videoWidth;
@@ -214,7 +222,7 @@ function draw() {
     fit(cam.video, 0, top + (pos > 1 ? vh : 0), w, ch);
     return;
   }
-  if (feed?.video?.readyState >= 2) {
+  if (visible(feed)) {
     ctx.fillStyle = '#090a0d';
     ctx.fillRect(0, 0, w, h);
     fit(feed.video, 0, 0, w, h);
@@ -222,7 +230,7 @@ function draw() {
     cards[scene] ??= artwork(w, h, scene, titles[scene]);
     ctx.drawImage(cards[scene], 0, 0);
   }
-  if (scene === 1 && cam?.video?.readyState >= 2) {
+  if (scene === 1 && visible(cam)) {
     const bw = w * (portrait ? 0.38 : 0.235),
       bh = (bw * 9) / 16,
       pad = w * 0.025,
@@ -309,9 +317,19 @@ $('micDelay').oninput = () => {
 };
 let talkingUntil = 0,
   ducking = false;
+// Recreate the delay buffer at private boundaries so delayed preview speech
+// cannot emerge when the operator starts a take or unmutes the microphone.
+function clearMicBuffer(ch) {
+  if (!ch.gate) return;
+  ch.gate.disconnect();
+  ch.delay?.disconnect();
+  ch.delay = ac.createDelay(1.1);
+  ch.delay.delayTime.value = Number($('micDelay').value) / 1000;
+  ch.gate.connect(ch.delay).connect(ch.gain);
+}
 function mix() {
   for (const [k, ch] of Object.entries(channels)) {
-    const silent = scene === 3 || (k === 'game' && scene !== 1),
+    const silent = scene === 3 || (k === 'game' && scene !== 1) || ch.paused,
       gain = ch.muted || silent ? 0 : ch.volume / 100;
     ch.btn.innerHTML = icon(ch.muted ? 'mute' : 'audio');
     ch.btn.setAttribute('aria-pressed', !!ch.muted);
@@ -332,7 +350,14 @@ function mix() {
       else node.gain.setTargetAtTime(value, ac.currentTime, 0.025);
     }
     // Mute before and after the delay line to keep private speech out of it.
-    if (ch.gate) ch.gate.gain.value = gain && !channels.mix.muted && channels.mix.volume > 0 ? 1 : 0;
+    if (ch.gate) {
+      const open = !!gain && !channels.mix.muted && channels.mix.volume > 0;
+      if (!open && ch.gate.gain.value) {
+        talkingUntil = 0;
+        clearMicBuffer(ch);
+      }
+      ch.gate.gain.value = open ? 1 : 0;
+    }
   }
 }
 $('duck').onchange = mix;
@@ -348,10 +373,10 @@ function meters() {
   for (const [key, ch] of Object.entries(channels)) {
     const v = ch.read?.() || 0;
     ch.meter.style.marginLeft = Math.min(100, Math.max(0, 100 + 40 * Math.log10(v || 0.001))) + '%';
-    if (key === 'voice' && v > 0.04) talkingUntil = now + 450;
-    if (session) session.peaks[key] = Math.max(session.peaks[key] || 0, v);
+    if (key === 'voice' && ch.gate?.gain.value && v > 0.04) talkingUntil = now + 450;
+    if (session && !session.stopping) session.peaks[key] = Math.max(session.peaks[key] || 0, v);
   }
-  const next = $('duck').checked && !!mic && !channels.voice.muted && now < talkingUntil;
+  const next = $('duck').checked && !!channels.voice.gate?.gain.value && now < talkingUntil;
   if (next !== ducking) {
     ducking = next;
     mix();
@@ -371,16 +396,17 @@ function refresh() {
   }
   const n = [main, cam, mic].filter(Boolean).length;
   $('count').textContent = n;
-  $('clear').disabled = !n || pending;
+  $('clear').disabled = !n && !pending;
   const block = pending || reserved || starting;
   $('record').disabled = !!session?.stopping || (!session && block);
   $('test').disabled = $('relay').disabled = block || !!session;
   mix();
   wake();
 }
-function disconnect(f) {
-  if (!f) return;
+function detachAudio(f) {
   if (f.ch) {
+    if (f.ch === channels.voice) talkingUntil = 0;
+    f.ch.paused = false;
     f.ch.input?.disconnect();
     f.ch.delay?.disconnect();
     f.ch.gate?.disconnect();
@@ -389,7 +415,64 @@ function disconnect(f) {
     f.ch.read = null;
     f.ch.gain = null;
     f.ch.input = null;
+    f.ch = null;
   }
+}
+function watchTrack(f, track) {
+  const isVideo = track.kind === 'video';
+  const name = f.key === 'mic' ? 'Microphone' : names[f.key] + (isVideo ? ' video' : ' sound');
+  const available = () => active(f.key) === f && (isVideo || !!f.ch);
+  function warn(message) {
+    if (session && !session.stopping) {
+      session.changed = true;
+      if (session.incidents.length < 12)
+        session.incidents.push(clock((performance.now() - session.began) / 1000) + ' · ' + message);
+    }
+    note(message);
+  }
+  track.onmute = () => {
+    if (!available()) return;
+    if (isVideo) f.videoPaused = true;
+    else f.ch.paused = true;
+    mix();
+    draw();
+    warn(name + ' paused. Check the source.');
+  };
+  track.onunmute = () => {
+    if (!available()) return;
+    if (isVideo) f.videoPaused = false;
+    else f.ch.paused = false;
+    mix();
+    draw();
+    wake();
+    note(name + ' is back.');
+  };
+  track.onended = () => {
+    if (!available()) return;
+    if (!isVideo && f.video) {
+      // Some capture cards and screen pickers lose only the audio endpoint.
+      detachAudio(f);
+      refresh();
+      warn(name + ' disconnected. Video is still on. Reconnect the source to restore sound.');
+      return;
+    }
+    const onAir = isVideo && session && ((f === main && scene === 1) || (f === cam && scene === 2));
+    if (onAir) choose(3);
+    disconnect(f);
+    warn(
+      name +
+        ' disconnected.' +
+        (onAir
+          ? ' Switched to silent Break. Reconnect and choose a scene.'
+          : ' Reconnect it to continue.'),
+    );
+  };
+  if (track.readyState === 'ended') track.onended();
+  else if (track.muted) track.onmute();
+}
+function disconnect(f) {
+  if (!f) return;
+  detachAudio(f);
   if (f.video) {
     f.video.pause();
     f.video.srcObject = null;
@@ -402,13 +485,18 @@ function disconnect(f) {
   refresh();
   draw();
 }
+let connectionEpoch = 0;
 $('clear').onclick = () => {
-  [main, cam, mic].forEach(disconnect);
+  // A pending permission prompt may resolve after disconnect. Ignore its tracks.
+  connectionEpoch++;
   choose(3);
+  [main, cam, mic].forEach(disconnect);
 };
 async function connect(key, id, aid) {
   if (reserved || pending || starting || session?.stopping) return;
   pending = true;
+  const requestedAt = connectionEpoch, requestedBy = session;
+  const cancelled = () => requestedAt !== connectionEpoch || requestedBy !== session || session?.stopping;
   refresh();
   let stream;
   try {
@@ -439,6 +527,10 @@ async function connect(key, id, aid) {
               : false,
       });
     await resume;
+    if (cancelled()) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
     // Avoid an active mic leaking through a second channel when its own fader is muted.
     const other = key === 'mic' ? main : mic;
     const inputId = stream.getAudioTracks()[0]?.getSettings().deviceId;
@@ -448,7 +540,9 @@ async function connect(key, id, aid) {
       inputId === other?.stream.getAudioTracks()[0]?.getSettings().deviceId
     ) {
       stream.getTracks().forEach((track) => track.stop());
-      note('That audio input is already in use. Pick a different mic or connect the card with video only.');
+      note(
+        'That audio input is already in use. Pick a different mic or connect the card with video only.',
+      );
       return;
     }
     const f = { key, stream };
@@ -457,7 +551,25 @@ async function connect(key, id, aid) {
       f.video.muted = true;
       f.video.playsInline = true;
       f.video.srcObject = stream;
-      await f.video.play();
+      // An unplugged USB camera can leave play() waiting forever for its first frame.
+      let deadline;
+      try {
+        await Promise.race([
+          f.video.play(),
+          new Promise((_, reject) => {
+            deadline = setTimeout(() => reject(new Error('No preview frame')), 10000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(deadline);
+      }
+      if (cancelled() || stream.getVideoTracks()[0]?.readyState !== 'live') {
+        f.video.pause();
+        f.video.srcObject = null;
+        stream.getTracks().forEach((track) => track.stop());
+        if (!cancelled()) note('No live picture. Reconnect your video device.');
+        return;
+      }
     }
     if (!['cam', 'mic'].includes(key)) disconnect(main);
     if (stream.getAudioTracks().length) {
@@ -466,11 +578,10 @@ async function connect(key, id, aid) {
       ch.gain = ac.createGain();
       ch.gain.gain.value = 0;
       if (key === 'mic') {
-        ch.delay = ac.createDelay(1.1);
-        ch.delay.delayTime.value = Number($('micDelay').value) / 1000;
         ch.gate = ac.createGain();
         ch.gate.gain.value = 0;
-        ch.input.connect(ch.gate).connect(ch.delay).connect(ch.gain);
+        ch.input.connect(ch.gate);
+        clearMicBuffer(ch);
       } else ch.input.connect(ch.gain);
       ch.gain.connect(master);
       ch.read = analyser(ch.gain);
@@ -479,15 +590,8 @@ async function connect(key, id, aid) {
     else if (key === 'cam') cam = f;
     else main = f;
     if (session) session.changed = true;
-    stream.getTracks().forEach(
-      (t) =>
-        (t.onended = () => {
-          if (active(key) === f) {
-            disconnect(f);
-            note(names[key] + ' disconnected. Reconnect it before recording.');
-          }
-        }),
-    );
+    for (const track of stream.getTracks()) watchTrack(f, track);
+    if (active(key) !== f) return;
     if (key !== 'mic' && scene !== 3) choose(main ? 1 : 2);
     if (scene === 3) {
       note('Connected privately. Choose Gameplay or Camera to leave Break.');
@@ -575,6 +679,7 @@ for (const [key, label] of Object.entries(names)) {
 }
 document.addEventListener('keydown', (e) => {
   if (
+    reserved ||
     $('modal').open ||
     e.repeat ||
     e.ctrlKey ||
@@ -586,14 +691,40 @@ document.addEventListener('keydown', (e) => {
     return;
   if (/^[1-4]$/.test(e.key)) choose(Number(e.key) - 1);
   if (e.key.toLowerCase() === 'm') channels.voice.btn.click();
+  if (e.key.toLowerCase() === 'k') addQuickMarker();
 });
 
 const relayEnabled = /* RELAY */false;
 $('relay').hidden = !relayEnabled;
 const clock = (s) =>
   [Math.floor(s / 60), Math.floor(s % 60)].map((i) => String(i).padStart(2, '0')).join(':');
+const quickMark = document.createElement('button');
+quickMark.id = 'quickMark';
+quickMark.className = 'bare';
+quickMark.title = 'Mark this moment (K). Add notes after recording.';
+quickMark.setAttribute('aria-keyshortcuts', 'K');
+quickMark.hidden = true;
+quickMark.onclick = addQuickMarker;
+$('time').after(quickMark);
+function addQuickMarker() {
+  if (!session || session.stopping) return;
+  const markers = session.markers;
+  const ms = Math.round(performance.now() - session.began);
+  const label = ['Intro', 'Gameplay', 'Camera', 'Break'][scene];
+  markers.push({ ms, scene: label, note: '' });
+  quickMark.textContent = 'Mark · K (' + markers.length + ')';
+  note('Marked ' + markerTime(ms) + ' · Add a note in Last take.');
+}
+function markerTime(ms) {
+  return clock(ms / 1000) + '.' + String(ms % 1000).padStart(3, '0');
+}
+function unsavedTake() {
+  return last && (!last.saved || (last.markers.length && !last.markersSaved));
+}
 function busy(mode) {
   const b = !!mode;
+  quickMark.hidden = !b;
+  quickMark.textContent = 'Mark · K';
   $('format').disabled = $('size').disabled = $('library').disabled = b;
   $('library').disabled = b || !last;
   $('test').disabled = b;
@@ -625,7 +756,10 @@ function send(s, path, body) {
 }
 async function start(mode) {
   if (session || pending || reserved || starting) return;
-  if (last && !last.saved && !confirm('Replace the unsaved take? Use Last take to save it first.'))
+  if (
+    unsavedTake() &&
+    !confirm('Replace unsaved video or clip markers? Use Last take to save them first.')
+  )
     return;
   let stream;
   starting = true;
@@ -633,6 +767,7 @@ async function start(mode) {
   try {
     await audio();
     if (session) return;
+    clearMicBuffer(channels.voice);
     mix();
     draw();
     const type = ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm'].find((t) =>
@@ -657,6 +792,9 @@ async function start(mode) {
       r,
       stream,
       chunks: [],
+      markers: [],
+      incidents: [],
+      base: 'Cueframe-' + Date.now(),
       bytes: 0,
       peaks: {},
       draws: 0,
@@ -749,9 +887,11 @@ async function finish(s) {
     session = null;
     busy(null);
     refresh();
-    note(s.mode === 'relay' && s.failure
-      ? 'Relay did not start. Check the receiver and close any other relay session before retrying.'
-      : 'No file was produced. Retry with 720p and keep the preview visible.');
+    note(
+      s.mode === 'relay' && s.failure
+        ? 'Relay did not start. Check the receiver and close any other relay session before retrying.'
+        : 'No file was produced. Retry with 720p and keep the preview visible.',
+    );
     return;
   }
   const duration = ((s.end || performance.now()) - s.began) / 1000;
@@ -770,6 +910,7 @@ async function finish(s) {
     output_peak: s.peaks.mix || 0,
     title_only_at_start: s.cardOnly,
     changed: !!s.changed,
+    source_events: s.incidents,
     hidden: !!s.hidden,
     interrupted: !!s.failure,
     check: s.mode === 'test',
@@ -781,7 +922,7 @@ async function finish(s) {
       report.encoded_frames = null;
     }
   }
-  last = { report, url: URL.createObjectURL(blob), mode: s.mode };
+  last = { report, url: URL.createObjectURL(blob), mode: s.mode, markers: s.markers, base: s.base };
   session = null;
   busy(null);
   refresh();
@@ -794,14 +935,18 @@ function review() {
   if (r.hidden)
     tips.push('The studio was hidden. Keep the window visible so the picture keeps updating.');
   if (r.interrupted)
-    tips.push(last.mode === 'relay'
-      ? 'Local stream interrupted. Save the copy, then check FFmpeg and the local receiver on port 1935.'
-      : 'Recording interrupted. Check playback before retrying.');
+    tips.push(
+      last.mode === 'relay'
+        ? 'Local stream interrupted. Save the copy, then check FFmpeg and the local receiver on port 1935.'
+        : 'Recording interrupted. Check playback before retrying.',
+    );
   if (r.check && r.seconds < 29.5)
     tips.push('Stopped early. Run the full 30 seconds for a complete rehearsal.');
   if (r.title_only_at_start)
     tips.push('You started on a title card. Choose Gameplay or Camera to test a live picture.');
-  if (r.changed) tips.push('A source changed. Check that the right picture and sound stayed connected.');
+  if (r.source_events.length) tips.push(...r.source_events);
+  else if (r.changed)
+    tips.push('A source changed. Check that the right picture and sound stayed connected.');
   if (!r.mic_present) tips.push('No microphone at the start. Add one for commentary.');
   else if (r.mic_peak < 0.012) tips.push('Mic was very quiet. Check mute, input and mic level.');
   if (r.game_present && !r.game_audio)
@@ -830,14 +975,74 @@ function review() {
   $('take').src = last.url;
   $('take').onerror = () => note('Playback failed. Retry with another browser.');
   $('download').href = last.url;
-  $('download').download = 'Cueframe-' + Date.now() + '.webm';
+  $('download').download = last.base + '.webm';
+  if (last.markers.length) reviewMarkers(last);
   $('download').onclick = () => (last.saved = true);
   $('report').onclick = () => {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' }));
-    a.download = 'Cueframe-check.json';
+    a.download = last.base + '-check.json';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  };
+}
+// Notes are local to the take and excluded from diagnostics sent to AI tools.
+function reviewMarkers(take) {
+  const section = document.createElement('section');
+  section.id = 'clipMarkers';
+  section.innerHTML =
+    '<h3>Clip markers</h3><p>Jump to a time and add a note. Save the list alongside your video.</p><div id="markerList"></div><button id="saveMarkers">Save markers (CSV)</button>';
+  $('take').after(section);
+  for (const item of take.markers) {
+    const line = document.createElement('div');
+    line.className = 'markerRow';
+    const jump = document.createElement('button');
+    jump.textContent = markerTime(item.ms);
+    jump.onclick = () => {
+      const video = $('take');
+      video.currentTime = item.ms / 1000;
+      video.play().catch(() => note('Press play to review this moment.'));
+    };
+    const field = document.createElement('input');
+    field.type = 'text';
+    field.maxLength = 160;
+    field.placeholder = item.scene + ' note';
+    field.setAttribute('aria-label', 'Note at ' + jump.textContent);
+    field.value = item.note;
+    field.oninput = () => {
+      item.note = field.value;
+      take.markersSaved = false;
+    };
+    const remove = document.createElement('button');
+    remove.setAttribute('aria-label', 'Remove marker at ' + jump.textContent);
+    remove.innerHTML = icon('x');
+    remove.onclick = () => {
+      take.markers.splice(take.markers.indexOf(item), 1);
+      take.markersSaved = false;
+      line.remove();
+      if (!take.markers.length) section.remove();
+    };
+    line.append(jump, field, remove);
+    $('markerList').append(line);
+  }
+  $('saveMarkers').onclick = () => {
+    // Quote commas and quotes and prevent formula interpretation in spreadsheets.
+    const csvCell = (value) => {
+      const text = /^[\s\u0000-\u001f]*[=+@-]/.test(value) ? "'" + value : value;
+      return '"' + text.replaceAll('"', '""') + '"';
+    };
+    const lines = [
+      'Timecode,Milliseconds,Scene,Note',
+      ...take.markers.map((m) => [markerTime(m.ms), m.ms, m.scene, csvCell(m.note)].join(',')),
+    ];
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(
+      new Blob(['\ufeff' + lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' }),
+    );
+    link.download = take.base + '-markers.csv';
+    link.click();
+    take.markersSaved = true;
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
   };
 }
 $('library').onclick = review;
@@ -891,7 +1096,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) wake();
 });
 window.addEventListener('beforeunload', (e) => {
-  if (session || (last && !last.saved)) {
+  if (session || unsavedTake()) {
     e.preventDefault();
     e.returnValue = true;
   }

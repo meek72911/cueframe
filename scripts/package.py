@@ -67,7 +67,7 @@ def launcher(exe: Path) -> bytes:
 def document_files():
     for name in ["START-HERE.txt", "README.md", "THIRD-PARTY.txt"]:
         yield name, read(ROOT / name)
-    for name in ["Compare.cmd", "Compare.ps1", "Guide.txt"]:
+    for name in ["Check-Windows.cmd", "Check-Windows.ps1", "Compare.cmd", "Compare.ps1", "Guide.txt"]:
         raw = read(ROOT / "bench" / name)
         yield f"bench/{name}", raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     for doc in sorted((ROOT / "docs").rglob("*")):
