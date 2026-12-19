@@ -1,0 +1,9 @@
+/target/
+/engine/
+/dist/
+*.webm
+*.mov
+*.mp4
+*.mkv
+*.log
+__pycache__/

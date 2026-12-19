@@ -1,0 +1,47 @@
+CUEFRAME  •  WINDOWS x64 PREVIEW 0.1
+
+Extract the entire ZIP. Keep the engine folder beside Cueframe.exe.
+Double-click Cueframe.exe. Edge or Chrome opens a local studio on this PC.
+Both the launcher and the bundled Isocast 0.0.11 preview are unsigned.
+Use a trusted copy and leave Windows security protections enabled.
+
+TRY IT WITHOUT GOING LIVE
+
+1. Choose Windows capture. Keep Test pattern selected and sound off.
+2. Click Record 30s privately. Let it finish. Choose Play last take.
+3. For a real rehearsal, choose Find devices. Select your PC display, the
+   game window or a USB capture card. Add your mic and facecam if wanted.
+4. Choose the correct sound source. Clap in view, speak, and move for
+   30 seconds. Play the clip. Listen for your voice over the game.
+5. Recordings opens your Videos / Cueframe folder. Each private check
+   saves a project with the MP4 and a local report when available.
+
+PS5 needs a compatible HDMI capture card and an audio feed from the console.
+For a phone, mirror it to the PC first, then choose App / phone and select
+that window. Hide notifications. A full display shows everything on it.
+A private check is a fixed-length recording and finishes even if you close
+the page. Start at 720p. Check PC shows diagnostics for the main engine.
+
+QUICK STUDIO
+
+This separate workspace has a live preview and short WebM recordings.
+Try the Intro, Gameplay, Camera and Break buttons. Press 4 for a silent
+break or M to mute your mic while the studio has focus. Keep the window
+visible. Choose Save video before closing. Disconnect all sources before
+switching workspaces. Quick studio scenes never go live.
+
+GOING LIVE IS OPTIONAL
+
+Windows capture > Use in Isocast creates and switches to a new collection.
+Live desk > Open Isocast opens the full studio. Check the program picture,
+mix and channel there. Enter the stream key only in Isocast. Return to
+Live desk, refresh and confirm the exact service you want to start.
+Closing Cueframe does NOT end a broadcast. Stop the stream and confirm
+it ended in Isocast and on your streaming service.
+
+PREVIEW LIMITS
+
+Windows capture and streaming on physical hardware still need validation.
+A successful private check cannot verify your connection to a live service.
+The optional comparison tool in bench measures resource use on your PC.
+For features, setup, tests and known limits, see README.md and docs.

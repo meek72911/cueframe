@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0OCA0OCIgd2lkdGg9IjI1NiIgaGVpZ2h0PSIyNTYiPgo8cmVjdCB4PSIwIiB5PSIwIiB3aWR0aD0iNDgiIGhlaWdodD0iNDgiIHJ4PSIxMCIgZmlsbD0iIzE4MWIyMCIvPgo8cGF0aCB0cmFuc2Zvcm09InRyYW5zbGF0ZSg2IDYpIiBmaWxsPSIjY2JmNzgyIiBkPSJNNCAyaDI4TDIxIDEzSDEydjEwaDlsMTEgMTFINFExIDM0IDEgMzFWNVExIDIgNCAyTTI0IDE4IDM0IDh2MjBaIi8+Cjwvc3ZnPgo="
+    />
+    <title>Cueframe • Studio</title>
+    <style>
+      /* STYLE */
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 36 36" width="34" height="34" fill="currentColor">
+          <path d="M4 2h28L21 13H12v10h9l11 11H4Q1 34 1 31V5Q1 2 4 2" />
+          <path d="m24 18 10-10v20Z" /></svg
+        >Cueframe
+      </div>
+      <span class="tag" id="brandTag">STUDIO</span>
+      <nav id="tabs" hidden aria-label="Workspace">
+        <button id="quickTab" aria-pressed="true">Quick studio</button
+        ><button id="nativeTab">Windows capture</button><button id="liveTab">Live desk</button>
+      </nav>
+      <div class="grow"></div>
+      <button id="help" class="bare" data-icon="help">Quick guide</button
+      ><button id="library" data-icon="film" disabled>Last take</button
+      ><button class="record" id="record" data-icon="record">Record</button>
+    </header>
+    <main id="quickPanel">
+      <div class="top">
+        <h1>My studio</h1>
+        <span id="state"><i></i>Local preview</span>
+        <div class="grow"></div>
+        <select id="size" aria-label="Recording resolution">
+          <option value="720">720p · 30 fps</option>
+          <option value="1080">1080p · 30 fps</option></select
+        ><button id="format" data-icon="wide">16:9</button>
+      </div>
+      <div class="grid">
+        <aside class="panel inputs">
+          <h2>Sources <small id="count">0</small></h2>
+          <p>Choose what viewers see.</p>
+          <div id="sources"></div>
+          <div class="inset">
+            <h3>Facecam position</h3>
+            <div class="positions" id="positions"></div>
+          </div>
+          <button id="clear" class="bare" data-icon="off" disabled>Disconnect all</button>
+        </aside>
+        <section class="stage">
+          <div class="monitor">
+            <canvas id="view" width="1280" height="720" aria-label="Recording preview"></canvas>
+          </div>
+          <div class="transport">
+            <span id="time">00:00</span>
+            <div class="grow"></div>
+            <button id="titleBtn" class="bare" data-icon="type">Edit title</button
+            ><button class="bare" id="full" aria-label="Fullscreen" data-icon="expand"></button>
+          </div>
+          <div class="scenes" id="scenes"></div>
+        </section>
+        <aside class="panel mixer">
+          <h2>Audio mixer <span data-icon="wave"></span></h2>
+          <p>Adjust what gets recorded.</p>
+          <div id="channels"></div>
+          <label class="switch"
+            ><input type="checkbox" id="duck" checked /><span>Lower game while I talk</span></label
+          >
+          <label class="switch"
+            ><input type="checkbox" id="noise" checked /><span>Reduce mic noise</span></label
+          >
+        </aside>
+      </div>
+      <section class="check">
+        <div class="pulse" data-icon="pulse"></div>
+        <div>
+          <h2>Stream Check</h2>
+          <p id="tip" role="status">
+            Record 30 seconds privately. Check the picture and sound before you go live.
+          </p>
+        </div>
+        <div class="grow"></div>
+        <button id="test" data-icon="play" class="accent">Run 30s check</button
+        ><button id="relay" hidden>Local RTMP</button>
+      </section>
+      <footer>
+        <span id="foot">Local only &nbsp; · &nbsp; No account required</span
+        ><span>Cueframe &nbsp; / &nbsp; 0.1 Preview</span>
+      </footer>
+    </main>
+    <dialog id="modal">
+      <div class="row">
+        <h2 id="heading"></h2>
+        <div class="grow"></div>
+        <button class="bare" data-icon="x" id="close" aria-label="Close"></button>
+      </div>
+      <div id="inside"></div>
+    </dialog>
+    <script>
+      /* ART */
+    </script>
+    <script>
+      /* APP */
+    </script>
+    <script>
+      /* NATIVE */
+    </script>
+  </body>
+</html>

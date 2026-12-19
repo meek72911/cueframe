@@ -1,0 +1,3 @@
+[submodule "upstream/isocast"]
+    path = upstream/isocast
+    url = https://github.com/anomalyco/isocast.git

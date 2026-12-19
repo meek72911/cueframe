@@ -1,0 +1,42 @@
+Compare the same game on the same PC
+
+1. Plug in the laptop. Use one repeatable game sequence, graphics preset, FPS
+   limit and power mode. Close unrelated tabs. Leave the game and recorder
+   running long enough to warm up before each measurement.
+2. Double-click Compare.cmd and pick one of the five labels. The label simply
+   names your result. The helper never starts or stops a recorder. Return to
+   the game within five seconds and repeat the same sequence for 30 seconds.
+3. Run the idle desktop and game alone first. Then run the game with OBS,
+   Isocast and Cueframe separately. Close the previous app between runs.
+   Use the same scene, size, frame rate, encoder, bitrate and preview setting.
+   Use a recording longer than the entire test. Keep all runs local.
+4. Repeat each case three times, rotating the order. Compare the middle
+   average of the three runs for each measurement. If you cannot match a
+   codec or setting, label the results as different workloads.
+
+Find the summary TXT and per-sample CSV in Videos\Cueframe\Bench. The files
+contain numbers and a run label. No account, window, device or game names
+are recorded. The helper uses Windows PowerShell and requests no elevation.
+If scripts are blocked, leave the policy unchanged and use Task Manager.
+
+What the numbers mean
+
+CPU percentages use the PC's logical processors. System memory in use is
+visible RAM minus available RAM. Each process group reports private resident
+memory only. A zero can mean that no matching process was running. Windows
+may restrict counters. Missing measurements are blank in the CSV.
+
+The busiest GPU engine and video encoder are measured across all adapters
+when Windows exposes the counters. These numbers cannot identify the GPU
+actually used by your game. They include background loads. The helper
+itself adds a little work. Run it in every case.
+
+Cueframe's native capture also runs Isocast processes. Include those when
+comparing its load. Edge includes WebView2 and all Edge tabs. Chrome also
+includes unrelated tabs. Compare total PC load first. Do not count all
+browser activity as Cueframe activity or judge by the launcher alone.
+
+For gameplay stutter use frame-time measurements from the game's own
+benchmark or a frame-time capture tool. Compare the slowest one percent of
+frames. Check recorder reports for missing frames, and watch a recorded
+clap to judge sound sync. This helper does not measure those directly.

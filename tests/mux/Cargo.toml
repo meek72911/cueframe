@@ -1,0 +1,10 @@
+[package]
+name = "cueframe-mux-smoke"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+isocast-mux = { path="../../upstream/isocast/crates/isocast-mux" }
+isocast-protocol = { path="../../upstream/isocast/crates/isocast-protocol" }
+anyhow = "1"
+[profile.dev]
+debug=0
