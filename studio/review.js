@@ -55,6 +55,7 @@
         if (r.summary.includes('720p')) {
           controls.append(
             action('Use 720p for next Windows check', () => {
+              byId('direct').checked = false;
               byId('height').value = '720';
               byId('separate').checked = false;
               byId('height').dispatchEvent(new Event('input', { bubbles: true }));

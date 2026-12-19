@@ -47,7 +47,7 @@ jobs:
           cargo build --locked --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked
-      - name: Verify the six native recording layouts
+      - name: Verify native recording layouts
         run: cargo test --locked --test native_engine upstream_validation -- --nocapture
       - name: Try three seconds of generated colour bars without opening personal inputs
         run: |

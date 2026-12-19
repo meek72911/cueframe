@@ -102,6 +102,11 @@ def fixture():
         setup = json.loads(Path(op[2 if op[0] == "setup" else 1]).read_text())
         assert "stream" not in setup
         assert setup["canvas"]["fps"] == 30
+        direct = not setup["recording"]["program"]["enabled"]
+        if direct:
+            assert setup["recording"]["iso"]["enabled"]
+            assert setup["recording"]["iso"]["sources"] == ["main-video"]
+            (base / ("direct-" + op[0])).write_text(json.dumps(setup))
         if op[0] == "setup":
             assert op[1] == "check"
             if setup["sources"][0]["kind"] == "window":
@@ -109,12 +114,13 @@ def fixture():
             result = dict(valid=True, issues=[])
         else:
             assert op[2:5] == ["--seconds", "10", "--folder"]
-            (base / "plan").write_text(json.dumps(setup))
+            if not direct:
+                (base / "plan").write_text(json.dumps(setup))
             partial = (base / "partial").exists()
-            folder = Path(op[5]) / ("Partial" if partial else "Test project")
+            folder = Path(op[5]) / ("Direct" if direct else "Partial" if partial else "Test project")
             folder.mkdir()
             files = []
-            for src in ("program", "main-video", "facecam"):
+            for src in (["main-video"] if direct else ["program", "main-video", "facecam"]):
                 path = folder / (src + ".mp4")
                 path.write_bytes(b"simulated data only")
                 files.append(dict(path=str(path), frames=300, source=src, audio=["voice", "game"],
@@ -158,6 +164,39 @@ def review(page, base):
     expect(page.locator("#nativeMessage")).to_contain_text("TestGPU")
     click("#validate")
     expect(page.locator("#nativeHeading")).to_have_text("Settings accepted")
+    expect(page.locator("#direct")).not_to_be_checked()
+    page.check("#direct")
+    expect(page.locator("#saveSetup")).to_be_disabled()
+    expect(page.locator("#useSetup")).to_be_disabled()
+    expect(page.locator("#height")).to_be_enabled()
+    page.select_option("#height", "1080")
+    click("#validate")
+    assert json.loads((base / "direct-setup").read_text())["sources"][0]["height"] == 1080
+    click('[data-source="screen"]')
+    expect(page.locator("#height")).to_be_disabled()
+    expect(page.locator("#nativeInfo")).to_contain_text("Source size")
+    page.select_option("#duration", "10")
+    decisions.append(True)
+    click("#runNative")
+    assert json.loads((base / "direct-record").read_text())["sources"][0]["kind"] == "display"
+    assert (base / "takes/Direct/Cueframe-check.json").exists()
+    page.check("#separate")
+    expect(page.locator("#direct")).to_be_disabled()
+    expect(page.locator("#direct")).not_to_be_checked()
+    page.uncheck("#separate")
+    page.select_option("#face", "cam")
+    expect(page.locator("#direct")).to_be_disabled()
+    page.select_option("#face", "")
+    page.select_option("#voiceIn", "headset")
+    expect(page.locator("#direct")).to_be_enabled()
+    page.locator("#offset").fill("80")
+    expect(page.locator("#direct")).to_be_disabled()
+    page.locator("#offset").fill("0")
+    page.select_option("#gameIn", "card-in")
+    expect(page.locator("#direct")).to_be_disabled()
+    page.select_option("#voiceIn", "")
+    page.select_option("#gameIn", "")
+    expect(page.locator("#direct")).to_be_enabled()
     click('[data-source="window"]')
     expect(page.locator("#runNative")).to_be_disabled()
     click("#findWindows")

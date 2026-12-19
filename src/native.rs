@@ -184,8 +184,8 @@ fn setup(o: &Value) -> Reply {
         return Err("Select a source before recording.".into());
     }
     let height = number(o, "height", 720)?;
-    if !matches!(height, 720 | 1080) {
-        return Err("Use 720p or 1080p.".into());
+    if !matches!(height, 360 | 720 | 1080) {
+        return Err("Use 360p, 720p or 1080p.".into());
     }
     let width = height * 16 / 9;
     let primary = selector(o, "primary_camera")?;
@@ -638,7 +638,7 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
         tips.push("The recording ended early. Check free disk space and device access.")
     }
     if drops > 0 {
-        tips.push("Frames were missed. Check the sources, try 720p and disable separate files.")
+        tips.push("Frames were missed. Check your sources and reduce the recording resolution or extra outputs.")
     }
     let recovery = &v["video_recovery"];
     if recovery["incident_count"].as_u64().unwrap_or_default() > 0

@@ -27,6 +27,8 @@ fn upstream_validation() {
     let folder = sandbox();
     for options in [
         json!({"composite":true,"test_pattern":true}),
+        json!({"composite":true,"test_pattern":true,"height":360}),
+        json!({"composite":false,"test_pattern":true,"height":720,"iso":true}),
         json!({"composite":true,"height":1080,"camera":"Facecam","mic":true,"mic_offset_ms":-100,"duck":true,"system_audio":true,"iso":true,"corner":"tl"}),
         json!({"composite":true,"primary_camera":"Capture Card","audio_input":"Card Audio","mic":true,"mic_id":"Microphone","duck":true,"camera":"USB camera"}),
         json!({"display":"primary","mic":true,"system_audio":true}),

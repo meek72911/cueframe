@@ -25,8 +25,10 @@
  <section class="panel"><h2>3 &nbsp; Review your layout</h2>
  <div id="layout"><b id="frameLabel"></b><span id="camBadge">Facecam</span></div>
  <div class="row"><small>Layout guide</small><div class="grow"></div><span id="nativeInfo"></span></div>
- <div class="pair"><label>Quality<select id="height"><option value="720">720p • lighter</option><option value="1080">1080p • sharper</option></select></label>
+ <div class="pair"><label>Quality<select id="height"><option value="720">720p • lighter</option><option value="1080">1080p • sharper</option><option value="360">360p • low load</option></select><span id="directSize" hidden>Source size</span></label>
  <label>Duration<select id="duration"><option value="30">30 seconds</option><option value="10">10 seconds</option><option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option></select></label></div>
+ <label class="switch"><input id="direct" type="checkbox" aria-describedby="directHint">Direct recording</label>
+ <p id="directHint"></p>
  <label class="switch"><input id="separate" type="checkbox">Also save each video source separately</label>
  <div class="actions"><button class="accent" id="runNative">Record private check</button><button id="validate">Check settings</button><button id="diagnose">Check PC</button></div>
  <p id="recHint">The recording ends automatically. Keep this window open.</p>
@@ -251,12 +253,32 @@
     $('reduce').disabled = !$('voiceIn').value || !$('gameIn').value;
     $('offset').disabled = !$('voiceIn').value;
     $('offsetLabel').textContent = $('offset').value + ' ms';
+    const direct = $('direct');
+    direct.disabled =
+      cam ||
+      $('separate').checked ||
+      !!($('voiceIn').value && $('gameIn').value) ||
+      (!!$('voiceIn').value && +$('offset').value !== 0);
+    if (direct.disabled) direct.checked = false;
+    const original = direct.checked && type !== 'pattern';
+    $('height').hidden = $('height').disabled = original;
+    $('directSize').hidden = !original;
+    $('directHint').textContent = direct.disabled
+      ? 'Direct needs one picture, no extra files, at most one sound input and zero mic delay.'
+      : direct.checked
+        ? 'Skips the layout. ' +
+          (original
+            ? 'Records at the source size.'
+            : 'The test pattern uses ' + $('height').value + 'p.') +
+          ' Turn off Direct to save or share a setup.'
+        : 'Record one picture at source size without combining layers.';
     $('nativeInfo').textContent =
-      $('height').value +
-      'p  ·  30 fps  ·  ' +
+      (original ? 'Source size' : $('height').value + 'p') +
+      '  ·  30 fps  ·  ' +
       ($('separate').checked ? (cam ? '3 files' : '2 files') : '1 file');
     const missing = unavailable();
-    for (const id of ['runNative', 'saveSetup', 'useSetup', 'validate']) $(id).disabled = missing;
+    for (const id of ['runNative', 'validate']) $(id).disabled = missing;
+    for (const id of ['saveSetup', 'useSetup']) $(id).disabled = missing || direct.checked;
     $('recHint').classList.toggle('warn', missing);
     $('runNative').textContent = 'Record ' + $('duration').value + 's privately';
     $('recHint').textContent = missing
@@ -270,7 +292,8 @@
     layout();
   };
   sources();
-  function settings() {
+  function settings(allowDirect = false) {
+    const direct = allowDirect && $('direct').checked && !$('direct').disabled;
     if (unavailable()) throw Error('A selected source is missing. Refresh the list and pick a source.');
     const v = $('voiceIn').value,
       g = $('gameIn').value,
@@ -287,8 +310,8 @@
       primary_camera: type === 'card' ? main : '',
       camera: $('face').value,
       corner: $('corner').value,
-      composite: true,
-      iso: $('separate').checked,
+      composite: !direct,
+      iso: direct || $('separate').checked,
       mic: !!v,
       mic_id: v === '@default' ? '' : v,
       system_audio: g === '@system',
@@ -349,7 +372,7 @@
     });
   $('validate').onclick = () =>
     task('Checking settings', async () => {
-      const r = await call('validate', settings());
+      const r = await call('validate', settings(true));
       result(
         r.valid ? 'Settings accepted' : 'Check settings',
         r.valid
@@ -405,14 +428,18 @@
           ($('face').value ? ' and your facecam' : '') +
           ' for ' +
           $('duration').value +
-          ' seconds?\nAudio • ' +
+          ' seconds?' +
+          ($('direct').checked
+            ? '\nDirect recording • ' + (type === 'pattern' ? $('height').value + 'p' : 'Source size')
+            : '') +
+          '\nAudio • ' +
           (audio.join(' + ') || 'Off') +
           '\nThis is a private take. Closing the window does not stop it.',
       )
     )
       return;
     task('Private recording', async () => {
-      const opts = settings(),
+      const opts = settings(true),
         start = performance.now();
       running = true;
       let ending = false;
@@ -464,6 +491,11 @@
               .filter(Boolean)
               .join('  /  ')
           : '';
+        const software = route?.encoders?.some((e) => /software/i.test(e.provider));
+        const warning =
+          software && r.dropped_frames > 0
+            ? 'Software encoding is active. Check your GPU driver, use 360p for a combined picture, or try Direct recording for a single source.'
+            : '';
         const playable = r.files.findIndex((f) => f.exists && f.source === 'program');
         const idx = playable < 0 ? r.files.findIndex((f) => f.exists) : playable;
         $('playNative').hidden = idx < 0;
@@ -501,6 +533,7 @@
               .join('\n') +
             '\n' +
             (routeText ? routeText + '\n' : '') +
+            (warning ? warning + '\n' : '') +
             r.tips.join(' ') +
             '\n' +
             (r.report_path || r.folder),
