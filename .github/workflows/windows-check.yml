@@ -1,0 +1,54 @@
+name: Windows recording check
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-check.yml
+      - src/**
+      - studio/**
+      - tests/native_engine.rs
+      - tests/mcp_stdio.rs
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Locate the Windows SDK
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw "Missing Windows SDK" }
+          $rc.DirectoryName >> $env:GITHUB_PATH
+          rustc --version
+      - name: Build and test the Windows launcher
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release
+      - name: Verify and install the pinned preview on this temporary runner
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP "IsocastSetup.exe"
+          Invoke-WebRequest "https://github.com/anomalyco/isocast/releases/download/v0.0.11/Isocast-0.0.11-windows-x64-setup.exe" -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne "da90ec8c5f18df2e767e81ca23f6498dda3e0cf9bd06c9252eb79268fb677193") { throw "Unexpected installer" }
+          $p = Start-Process $file -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode) { throw "Installer returned $($p.ExitCode)" }
+          $cli = Join-Path $env:LOCALAPPDATA 'Programs\Isocast\isocast.exe'
+          if (!(Test-Path $cli)) { throw "No Isocast CLI" }
+          "ISOCAST_TEST_BIN=$cli" >> $env:GITHUB_ENV
+      - name: Verify the six native recording layouts
+        run: cargo test --locked --release --test native_engine upstream_validation -- --nocapture
+      - name: Try three seconds of generated colour bars without opening personal inputs
+        run: |
+          $env:ISOCAST_TEST_RECORD = '1'
+          cargo test --locked --release --test native_engine upstream_validation -- --nocapture
