@@ -292,7 +292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Engine::detect(),
             )
         }
-        _ => Err("See README.md for Cueframe commands.".into()),
+        _ => Err("See README.md for Cueframe Studio commands.".into()),
     }
 }
 
