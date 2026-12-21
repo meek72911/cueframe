@@ -1,6 +1,14 @@
-# Cueframe 0.2
+# Cueframe Studio
 
 A Windows streaming preview built on the Isocast 0.0.11 Rust engine. Rehearse privately, fix sound and layout issues, then move your setup into Isocast and run the show.
+
+## Available previews
+
+- **Windows v0.2:** unsigned portable preview, verified with a synthetic Windows recording. Extract it and open `Cueframe.exe`.
+- **Android Recorder Lab v0.1:** separately built 720p screen recorder with no audio or live streaming. A real-phone run is not yet verified. It is not Cueframe Studio for Android.
+- **MCP:** a [separate adapter](https://github.com/meek72911/cueframe-mcp), not included in either binary.
+
+See [release checks and artifact hashes](docs/Release-previews.md).
 
 ## Start
 
