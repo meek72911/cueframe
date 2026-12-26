@@ -86,7 +86,19 @@ def main():
         except subprocess.TimeoutExpired:
             subprocess.run(['taskkill','/PID',str(result.pid),'/T','/F'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,check=False);result.kill();result.communicate(timeout=10)
             raise RuntimeError('Owned acceptance process timed out: '+name)
-        if result.returncode!=0 or len(stdout)>1_048_576 or len(stderr)>1_048_576:raise RuntimeError('Acceptance failed: '+name)
+        if result.returncode!=0 or len(stdout)>1_048_576 or len(stderr)>1_048_576:
+            # Report only a bounded, non-sensitive diagnostic from owned fixture tests.
+            detail={'test':name,'exit_code':result.returncode,'stdout_bytes':len(stdout),'stderr_bytes':len(stderr)}
+            if len(stderr)<=1_048_576:
+                trace=stderr.decode('utf-8','replace')
+                known={'ModuleNotFoundError','ImportError','AssertionError','ValueError','RuntimeError','OSError','FileNotFoundError','TimeoutError','TimeoutExpired','CalledProcessError','PermissionError','JSONDecodeError','UnicodeDecodeError','TypeError','AttributeError','KeyError','IndexError'}
+                klass=re.findall(r'(?m)^([A-Za-z][A-Za-z0-9]{0,63})(?::|\r?$)',trace)
+                if klass and klass[-1] in known:detail['error_type']=klass[-1]
+                frames=re.findall(r'File "[^"\r\n]*[\\/]([A-Za-z0-9_]+\.py)", line (\d+)',trace)
+                owned=[(file,int(line)) for file,line in frames if (ROOT/'tests'/file).is_file()]
+                if owned:detail['test_file'],detail['test_line']=owned[-1]
+            report['failure']=detail;save()
+            raise RuntimeError('Acceptance failed: '+name)
         if receipt:
             data=json.loads(pathlib.Path(receipt).read_text(encoding='utf-8'))
         else:data=json.loads(stdout)

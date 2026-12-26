@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exact independent scaled geometry and native outline raster; fixed raw transport proof."""
-import hashlib,json,pathlib,statistics,subprocess,sys,time,resource,copy,struct
+import hashlib,json,pathlib,statistics,subprocess,sys,time,copy,struct
 from workspace_sans_native import oracle,capsule,run
 W,H=640,360;S=5
 
@@ -25,6 +25,8 @@ def composite(src,sw,sh,target,r,scale=S):
 def rect(x,y,w,h,cl=0,ct=0,cr=0,cb=0,opacity=1000):return {'x':x,'y':y,'width':w,'height':h,'crop_left':cl,'crop_top':ct,'crop_right':cr,'crop_bottom':cb,'opacity_permille':opacity}
 def source(i):return {'id':i,'source_kind':'image','gain_centidb':0,'muted':False}
 if __name__=='__main__':
+ # The standalone Linux RSS benchmark alone needs the Unix resource module.
+ import resource
  B=str(pathlib.Path(sys.argv[1]).resolve());checks=[];records=[];lat=[]
  pixels=bytes([230,10,30,255,30,220,55,140,100,230,255,248,245,210,9,64]);pixels2=bytes([40,90,220,255,200,120,30,100,60,120,80,90,50,220,170,0]);r1=rect(-2,2,87,61,1,2,3,4);r2=rect(33,24,23,29,2,0,3,1,637);project={'schema_version':1,'scenes':[5],'sources':[source(1),source(2)],'layers':[{'id':1,'scene':5,'source':1,'order':9,'rect':r1,'visible':True},{'id':2,'scene':5,'source':2,'order':15,'rect':r2,'visible':True}],'preview':5};obj={'canvas':{'width':128,'height':72},'bindings':[{'id':1,'size':{'width':2,'height':2},'rgba':list(pixels)},{'id':2,'size':{'width':2,'height':2},'rgba':list(pixels2)}],'import':{'expected_revision':0,'project':project}};expected=bytes(composite(pixels2,2,2,composite(pixels,2,2,bytearray(W*H*4),r1),r2));
  for program in [False,True]:

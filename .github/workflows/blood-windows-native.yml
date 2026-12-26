@@ -1,6 +1,7 @@
 name: Cueframe latest Blood local synthetic Windows verification
 on:
   # Specific owner-approved source + workflow branch update runs this gate.
+  # Portability retry: import shared pixel oracles without Unix-only RSS sampling.
   # workflow_dispatch alone cannot start a new workflow absent from default.
   push:
     branches: [blood-control-port]
