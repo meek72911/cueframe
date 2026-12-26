@@ -154,13 +154,23 @@ jobs:
           if (!(Test-Path -LiteralPath $wheel -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $wheel).Hash.ToLowerInvariant() -ne $expected) { throw 'Official PyPI Windows FFmpeg wheel hash differs' }
           & $env:CUEFRAME_PYTHON -m pip install --disable-pip-version-check --no-index --no-deps $wheel
           if ($LASTEXITCODE) { throw 'Verified local wheel install failed' }
+          # Independent text-raster oracle requires the same fontTools version verified locally.
+          & $env:CUEFRAME_PYTHON -m pip download --disable-pip-version-check --only-binary=:all: --no-deps --dest $wheels fonttools==4.61.1
+          if ($LASTEXITCODE) { throw 'Pinned fonttools wheel download failed' }
+          $fontwheel=Join-Path $wheels 'fonttools-4.61.1-cp312-cp312-win_amd64.whl'
+          $fontsha='497c31ce314219888c0e2fce5ad9178ca83fe5230b01a5006726cdf3ac9f24d9'
+          if (!(Test-Path -LiteralPath $fontwheel -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $fontwheel).Hash.ToLowerInvariant() -ne $fontsha) { throw 'Official PyPI Windows fonttools wheel hash differs' }
+          & $env:CUEFRAME_PYTHON -m pip install --disable-pip-version-check --no-index --no-deps $fontwheel
+          if ($LASTEXITCODE) { throw 'Verified fonttools wheel install failed' }
+          & $env:CUEFRAME_PYTHON -c "import sys; sys.path.insert(0,'tests'); import PIL,mcp,playwright,jsonschema,psutil,fontTools; from fontTools.ttLib import TTFont; from fontTools.pens.basePen import BasePen; import orientation_native,chroma_native,media_linear_native,media_workspace_native,workspace_sans_native"
+          if ($LASTEXITCODE) { throw 'Acceptance import preflight failed' }
           $ffmpeg=& $env:CUEFRAME_PYTHON -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
           if ($LASTEXITCODE -or !(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) { throw 'Pinned FFmpeg executable unavailable' }
           "FFMPEG_EXECUTABLE=$ffmpeg" >> $env:GITHUB_ENV
           $edge=Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
           if (!(Test-Path -LiteralPath $edge -PathType Leaf)) { throw 'Expected official Windows runner Edge installation missing' }
           "CHROMIUM_EXECUTABLE=$edge" >> $env:GITHUB_ENV
-          @{browser='runner Microsoft Edge';product_version=(Get-Item -LiteralPath $edge).VersionInfo.ProductVersion;ffmpeg_wheel_sha256=$expected;ffmpeg_exe_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $ffmpeg).Hash.ToLowerInvariant();python='3.12';scope='pinned top-level dependencies; transitive versions not fully locked'} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:CUEFRAME_PROOF 'browser-proof.json')
+          @{browser='runner Microsoft Edge';product_version=(Get-Item -LiteralPath $edge).VersionInfo.ProductVersion;ffmpeg_wheel_sha256=$expected;fonttools_wheel_sha256=$fontsha;ffmpeg_exe_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $ffmpeg).Hash.ToLowerInvariant();python='3.12';scope='pinned top-level dependencies; transitive versions not fully locked'} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:CUEFRAME_PROOF 'browser-proof.json')
       - name: Actual latest native local synthetic verification
         run: |
           & $env:CUEFRAME_PYTHON tests/windows_latest_acceptance.py $env:CUEFRAME_PROOF
