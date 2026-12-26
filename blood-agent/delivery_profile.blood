@@ -1,0 +1,72 @@
+namespace cueframe_agent
+fn profile_parse(c:std.json.Cursor)->cueframe_core.DeliveryProfile fails{std.json.Bad}{
+    if !fields_match(c,["id","target","transport","height","fps","bitrate_kbps","audio_kbps","keyframe_seconds"])?{fail bad_input()}
+    let target=match c.field("target")?.as_str()?{"youtube"=>cueframe_core.DeliveryTarget.Youtube,"kick"=>cueframe_core.DeliveryTarget.Kick,"custom"=>cueframe_core.DeliveryTarget.Custom,_=>fail bad_input()}
+    cueframe_core.DeliveryProfile{id:c.field("id")?.as_u64()?,target:target,transport:transport_name(c.field("transport")?.as_str()?)?,height:capture_u32(c.field("height")?)?,fps:capture_u32(c.field("fps")?)?,bitrate_kbps:capture_u32(c.field("bitrate_kbps")?)?,audio_kbps:capture_u32(c.field("audio_kbps")?)?,keyframe_seconds:capture_u32(c.field("keyframe_seconds")?)?}
+}
+fn profile_packet(id:u64,g:u64,key:bool)->cueframe_core.StreamPacket{
+    cueframe_core.StreamPacket{session:1,generation:g,lease:id,bytes:1024,pts_ns:id,keyframe:key}
+}
+fn profile_rehearsal(p:cueframe_core.DeliveryProfile)->str fails{std.json.Bad}{
+    // Native metadata policy rehearsal, no socket or external action.
+    let s=cueframe_core.new_packet_stream(p.id,p.transport)
+    if cueframe_core.packet_start(mut s,1,true)!=.Applied||cueframe_core.packet_connected(mut s,1,1)!=.Applied{fail bad_input()}
+    if cueframe_core.packet_submit(mut s,profile_packet(1,1,true)).code!=.Queued{fail bad_input()}
+    let .Some(_)=cueframe_core.packet_claim(mut s)else{fail bad_input()}
+    let .Some(done)=cueframe_core.packet_complete(mut s,1,1,1,true)else{fail bad_input()}
+    if !done.count_as_sent{fail bad_input()}
+    if cueframe_core.packet_submit(mut s,profile_packet(2,1,false)).code!=.Queued{fail bad_input()}
+    let dropped=cueframe_core.packet_disconnect(mut s,1,1,0)
+    if dropped.code!=.Applied||dropped.retired.len()!=1||dropped.retired[0]!=2{fail bad_input()}
+    if cueframe_core.packet_retry(mut s,1,1,249)!=.WrongPhase||cueframe_core.packet_retry(mut s,1,1,250)!=.Applied||cueframe_core.packet_connected(mut s,1,2)!=.Applied{fail bad_input()}
+    if cueframe_core.packet_submit(mut s,profile_packet(3,2,false)).code!=.NeedKeyframe||cueframe_core.packet_submit(mut s,profile_packet(3,2,true)).code!=.Queued{fail bad_input()}
+    let .Some(_)=cueframe_core.packet_claim(mut s)else{fail bad_input()}
+    if cueframe_core.packet_complete(mut s,1,1,3,true).is_some(){fail bad_input()}
+    let .Some(final)=cueframe_core.packet_complete(mut s,1,2,3,true)else{fail bad_input()}
+    if !final.count_as_sent{fail bad_input()}
+    if cueframe_core.packet_stop(mut s,1).code!=.Applied||cueframe_core.packet_stopped(mut s,1,2)!=.Applied{fail bad_input()}
+    let status=cueframe_core.packet_status(s)
+    let sent=status.sent;let drops=status.dropped;let generation=status.generation
+    "{\"scope\":\"native_metadata_rehearsal_only\",\"simulated_sent\":$sent,\"simulated_dropped\":$drops,\"generation\":$generation,\"keyframe_recovery\":true,\"terminal_phase\":\"idle\"}"
+}
+fn provider_advice(p:cueframe_core.DeliveryProfile)->str{
+    if p.target==.Youtube{
+        let minimum:u32=if p.height==720{3000}else{5000}
+        let suggested:u32=if p.height==720{8000}else{14000}
+        let below=bool_json(p.bitrate_kbps<minimum)
+        let protocol=bool_json(p.transport==.Rtmp||p.transport==.Rtmps)
+        "{\"target\":\"youtube\",\"h264_min_kbps\":$minimum,\"h264_recommended_kbps\":$suggested,\"below_h264_min\":$below,\"transport_documented\":$protocol,\"audio_sample_rate_intent\":44100,\"video_codec_intent\":\"h264\",\"rate_control_intent\":\"cbr\",\"provider_verified\":false}"
+    }else if p.target==.Kick{
+        let protocol=bool_json(p.transport==.Rtmps)
+        "{\"target\":\"kick\",\"h264_max_kbps\":8000,\"transport_documented\":$protocol,\"audio_sample_rate_intent\":48000,\"video_codec_intent\":\"h264\",\"rate_control_intent\":\"cbr\",\"provider_verified\":false}"
+    }else{"{\"target\":\"custom\",\"provider_verified\":false}"}
+}
+pub fn delivery_profile_batch(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["profiles","selected","rehearse"])?{fail bad_input()}
+    let s=cueframe_core.new_profile_store()
+    let rows=c.field("profiles")?;let n:u64=0
+    while rows.next_elem()? is .Some(row){
+        let p=profile_parse(row)?
+        if n>=4||cueframe_core.profile_get(s,p.id).is_some()||cueframe_core.profile_upsert(mut s,n,p)!=.Applied{fail bad_input()}
+        n+=1
+    }
+    let id=c.field("selected")?.as_u64()?
+    if cueframe_core.profile_choose(mut s,n,id)!=.Applied{fail bad_input()}
+    let .Proposed(proposal)=cueframe_core.profile_propose(mut s,n+1)else{fail bad_input()}
+    let rehearse=c.field("rehearse")?.as_bool()?
+    let receipt=match cueframe_core.profile_confirm_rehearsal(mut s,n+1,proposal.ticket,rehearse){.Allowed(p)=>profile_rehearsal(p)?,.Denied=>"null",_=>fail bad_input()}
+    let selected=proposal.profile;let height=selected.height;let fps=selected.fps;let rate=selected.bitrate_kbps;let audio=selected.audio_kbps;let advice=provider_advice(selected)
+    "{\"ok\":true,\"scope\":\"offline_delivery_profiles\",\"profiles\":$n,\"selected\":$id,\"height\":$height,\"fps\":$fps,\"bitrate_kbps\":$rate,\"audio_kbps\":$audio,\"provider_connected\":false,\"needs_external_setup\":true,\"external_effects\":false,\"rehearsal\":$receipt,\"provider_guidance\":$advice}"
+}
+pub fn delivery_profile_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){if input.len()>=16384{return 2};input.push_byte(byte)}
+        chunk.clear()
+    }
+    try{let body=input.to_str()?;let _=std.json.decode_value_bytes(body,16)?;let result=delivery_profile_batch(std.json.Cursor.new(body))?;std.sys.Stdio.write_out("$result\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}
+
+pub fn delivery_tool_json()->str{
+    "{\"name\":\"local_delivery_validate\",\"description\":\"Validate up to four offline delivery drafts and deliberately rehearse native metadata policy only. No real endpoints, credentials, connection or stream.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"profiles\",\"selected\",\"rehearse\"],\"properties\":{\"profiles\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":4,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"target\",\"transport\",\"height\",\"fps\",\"bitrate_kbps\",\"audio_kbps\",\"keyframe_seconds\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"target\":{\"enum\":[\"youtube\",\"kick\",\"custom\"]},\"transport\":{\"enum\":[\"rtmp\",\"rtmps\",\"srt\"]},\"height\":{\"enum\":[720,1080]},\"fps\":{\"const\":30},\"bitrate_kbps\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":14000},\"audio_kbps\":{\"enum\":[96,128,160,192]},\"keyframe_seconds\":{\"const\":2}}}},\"selected\":{\"type\":\"integer\",\"minimum\":1},\"rehearse\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":true}}"
+}

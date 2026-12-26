@@ -1,0 +1,33 @@
+namespace cueframe_core
+test "gain ramp progression, interruption, immediate mute and smooth unmute"{
+    let r=new_gain_ramp()
+    let input=Vec.filled<i16>(8,10000)
+    let out=Vec.filled<i16>(8,0)
+    assert retarget_gain(mut r,0,4,false)
+    assert apply_gain_ramp(mut r,input,mut out)
+    assert out[0]==7500&&out[2]==5000&&out[4]==2500&&out[6]==0&&r.current==0
+    assert retarget_gain(mut r,32768,4,false)
+    let small:Vec<i16>=[10000,10000]
+    let o=Vec.filled<i16>(2,0)
+    assert apply_gain_ramp(mut r,small,mut o)
+    assert o[0]==2500&&r.current==8192
+    assert retarget_gain(mut r,16384,2,false)
+    assert apply_gain_ramp(mut r,small,mut o)
+    assert o[0]==3750&&r.current==12288
+    assert retarget_gain(mut r,32768,4,true)
+    assert apply_gain_ramp(mut r,input,mut out)
+    for v in out{assert v==0}
+    assert retarget_gain(mut r,32768,4,false)
+    assert apply_gain_ramp(mut r,input,mut out)
+    assert out[0]==2500&&out[2]==5000&&out[4]==7500&&out[6]==10000
+}
+test "invalid ramp configuration cannot change state or output"{
+    let r=new_gain_ramp()
+    let old=r
+    assert !retarget_gain(mut r,65537,480,false)&&r==old
+    assert !retarget_gain(mut r,32768,0,false)&&r==old
+    let input:Vec<i16>=[1,2,3]
+    let out:Vec<i16>=[99,99,99]
+    assert !apply_gain_ramp(mut r,input,mut out)&&r==old
+    for v in out{assert v==99}
+}

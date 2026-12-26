@@ -1,0 +1,48 @@
+namespace cueframe_core
+fn packet(lease:u64,key:bool,g:u64)->StreamPacket{StreamPacket{session:1,generation:g,lease:lease,bytes:1024*1024,pts_ns:lease,keyframe:key}}
+test "keyframe gating byte cap flush explicit exact retirement and no hidden drop"{
+    let s=new_packet_stream(1,.Rtmps)
+    assert packet_start(mut s,1,false)==.ConfirmRequired
+    assert packet_start(mut s,1,true)==.Applied
+    assert packet_connected(mut s,1,1)==.Applied
+    assert packet_submit(mut s,packet(1,false,1)).code==.NeedKeyframe
+    assert packet_submit(mut s,packet(1,true,1)).code==.Queued
+    assert packet_claim(mut s)==.Some(packet(1,true,1))
+    for i in 2..5{assert packet_submit(mut s,packet(i,false,1)).code==.Queued}
+    assert packet_status(s).bytes==4194304
+    let flushed=packet_submit(mut s,packet(5,false,1))
+    assert flushed.code==.NeedKeyframe&&flushed.retired.len()==3
+    assert flushed.retired[0]==2&&flushed.retired[2]==4
+    assert packet_status(s).bytes==1048576&&packet_status(s).needs_key
+    assert packet_submit(mut s,packet(5,true,1)).code==.Queued
+    assert packet_complete(mut s,1,1,1,true)==.Some(PacketCompletion{lease:1,count_as_sent:true})
+    assert packet_claim(mut s)==.Some(packet(5,true,1))
+    assert packet_complete(mut s,1,1,5,true)==.Some(PacketCompletion{lease:5,count_as_sent:true})
+    assert packet_status(s).sent==2&&packet_status(s).dropped==3&&packet_status(s).bytes==0
+}
+test "disconnect requires returning claimed lease before retry; stale generation never counts"{
+    let s=new_packet_stream(1,.Srt)
+    assert packet_start(mut s,1,true)==.Applied
+    assert packet_connected(mut s,1,1)==.Applied
+    assert packet_submit(mut s,packet(1,true,1)).code==.Queued
+    assert packet_claim(mut s) is .Some(_)
+    assert packet_submit(mut s,packet(2,false,1)).code==.Queued
+    assert packet_complete(mut s,1,1,1,false) is .None
+    let stopped=packet_disconnect(mut s,1,1,100)
+    assert stopped.code==.Applied&&stopped.retired.len()==1&&stopped.retired[0]==2
+    assert packet_retry(mut s,1,1,350)==.WrongPhase
+    assert packet_complete(mut s,1,1,1,true)==.Some(PacketCompletion{lease:1,count_as_sent:false})
+    assert packet_retry(mut s,1,1,349)==.WrongPhase
+    assert packet_retry(mut s,1,1,350)==.Applied
+    assert packet_connected(mut s,1,1)==.Stale
+    assert packet_connected(mut s,1,2)==.Applied
+    assert packet_submit(mut s,packet(3,false,2)).code==.NeedKeyframe
+    assert packet_submit(mut s,packet(3,true,2)).code==.Queued
+    assert packet_claim(mut s) is .Some(_)
+    assert packet_complete(mut s,1,1,3,true) is .None
+    assert packet_complete(mut s,1,2,3,true)==.Some(PacketCompletion{lease:3,count_as_sent:true})
+    let stop=packet_stop(mut s,1)
+    assert stop.code==.Applied
+    assert packet_stopped(mut s,1,2)==.Applied
+    assert packet_status(s).phase==.Idle
+}

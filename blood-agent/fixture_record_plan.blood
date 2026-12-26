@@ -1,0 +1,48 @@
+namespace cueframe_agent
+pub fn fixture_plan(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["profile","seconds","confirm_local"])?{fail bad_input()}
+    let name=c.field("profile")?.as_str()?
+    let profile=match name{"program_still"=>cueframe_core.FixtureRecordProfile.ProgramStill,"program_still_640"=>cueframe_core.FixtureRecordProfile.ProgramStill640,"unified_av"=>cueframe_core.FixtureRecordProfile.UnifiedAv,"lossless_720"=>cueframe_core.FixtureRecordProfile.Lossless720,"lossless_1080"=>cueframe_core.FixtureRecordProfile.Lossless1080,"h264_720"=>cueframe_core.FixtureRecordProfile.H264720,"h264_1080"=>cueframe_core.FixtureRecordProfile.H2641080,_=>fail bad_input()}
+    let .Some(p)=cueframe_core.fixture_record_plan(profile,c.field("seconds")?.as_u64()?,c.field("confirm_local")?.as_bool()?)else{fail bad_input()}
+    let seconds=p.seconds;let frames=p.frames;let w=p.width;let h=p.height;let audio=bool_json(p.audio);let lossy=bool_json(p.lossy);let confirmed=bool_json(p.locally_confirmed)
+    let scope=if name=="program_still"||name=="program_still_640"{"frozen_native_program_plan_only"}else{"fixed_synthetic_record_plan_only"}
+    "{\"ok\":true,\"scope\":\"$scope\",\"profile\":\"$name\",\"seconds\":$seconds,\"frames\":$frames,\"width\":$w,\"height\":$h,\"fps\":30,\"audio\":$audio,\"lossy\":$lossy,\"explicit_local_confirmation\":$confirmed,\"external_effects\":false,\"max_output_bytes\":33554432}"
+}
+fn fixture_job_plan(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["expected_job","expected_program","plan"])?{fail bad_input()}
+    let job=c.field("expected_job")?.as_u64()?
+    if job>4{fail bad_input()}
+    let program=c.field("expected_program")?.as_u64()?
+    let plan=fixture_plan(c.field("plan")?)?
+    let name=c.field("plan")?.field("profile")?.as_str()?;let is_program=name=="program_still"||name=="program_still_640"
+    if is_program!=(program>0){fail bad_input()}
+    "{\"expected_job\":$job,\"expected_program\":$program,\"plan\":$plan}"
+}
+pub fn fixture_plan_stdin(job:bool)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){if input.len()>=16384{return 2};input.push_byte(byte)}
+        chunk.clear()
+    }
+    try{let body=input.to_str()?;let _=std.json.decode_value_bytes(body,16)?;let result=if job{fixture_job_plan(std.json.Cursor.new(body))?}else{fixture_plan(std.json.Cursor.new(body))?};std.sys.Stdio.write_out("$result\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}
+pub fn fixture_plan_tool_json()->str{
+    "{\"name\":\"local_recording_plan\",\"description\":\"Plan a generated synthetic chart or immutable native Program still recording only. Explicit confirmation is a local intent field, not permission to write files, access devices or start live recording.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"profile\",\"seconds\",\"confirm_local\"],\"properties\":{\"profile\":{\"enum\":[\"program_still\",\"program_still_640\",\"unified_av\",\"lossless_720\",\"lossless_1080\",\"h264_720\",\"h264_1080\"]},\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4},\"confirm_local\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":true}}"
+}
+
+fn transition_clip_json(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["expected_job","expected_program","steps","confirm_local"])?{fail bad_input()}
+    let job=c.field("expected_job")?.as_u64()?;let program=c.field("expected_program")?.as_u64()?;if job>4||program==0{fail bad_input()}
+    let .Some(p)=cueframe_core.transition_clip_plan(c.field("steps")?.as_u64()?,c.field("confirm_local")?.as_bool()?)else{fail bad_input()}
+    let steps=p.steps;let frames=p.frames;let confirmed=bool_json(p.locally_confirmed)
+    "{\"ok\":true,\"scope\":\"frozen_native_transition_plan_only\",\"expected_job\":$job,\"expected_program\":$program,\"steps\":$steps,\"frames\":$frames,\"width\":640,\"height\":360,\"fps\":30,\"audio\":false,\"explicit_local_confirmation\":$confirmed,\"external_effects\":false,\"max_output_bytes\":33554432}"
+}
+pub fn transition_clip_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(512);let input=std.bytes.Bytes.with_capacity(512)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for b in chunk.view_of(){if input.len()>=512{return 2};input.push_byte(b)};chunk.clear()}
+    try{let body=input.to_str()?;let _=std.json.decode_value_bytes(body,8)?;let result=transition_clip_json(std.json.Cursor.new(body))?;std.sys.Stdio.write_out("$result\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}
+
+pub fn transition_clip_tool_json()->str{
+    "{\"name\":\"local_transition_clip_plan\",\"description\":\"Plan a previously committed high native transition export only. No capture, actual file write, or live action.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"expected_job\",\"expected_program\",\"steps\",\"confirm_local\"],\"properties\":{\"expected_job\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4},\"expected_program\":{\"type\":\"integer\",\"minimum\":1},\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"confirm_local\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":true}}"
+}

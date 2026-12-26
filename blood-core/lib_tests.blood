@@ -1,0 +1,172 @@
+namespace cueframe_core
+
+fn good() -> Receipt {
+    Receipt { unique_outputs: 1, headers_ok: true, frames_ok: true, audio_ok: true, duration_ms: 30000, dropped_frames: 0, duplicates: false, complete_metrics: true }
+}
+
+test "baseline settings and direct limits" {
+    let s = default_spec()
+    assert valid_spec(s)
+    assert s.height == 720
+    assert s.fps == 30
+    assert expected_outputs(s) == 1
+    let direct = s
+    direct.direct = true
+    direct.height = 1080
+    assert valid_spec(direct)
+    direct.audio_inputs = 2
+    assert !valid_spec(direct)
+    direct.audio_inputs = 1
+    direct.facecam = true
+    assert !valid_spec(direct)
+    direct.facecam = false
+    direct.mic_delay_ms = 1
+    assert !valid_spec(direct)
+}
+
+test "invalid inputs and expected separate outputs" {
+    let s = default_spec()
+    s.height = 2160
+    assert !valid_spec(s)
+    s.height = 360
+    s.fps = 60
+    assert !valid_spec(s)
+    s.fps = 30
+    s.seconds = 0
+    assert !valid_spec(s)
+    s.seconds = 301
+    assert !valid_spec(s)
+    s.seconds = 300
+    s.mic_delay_ms = 501
+    assert !valid_spec(s)
+    s.mic_delay_ms = -500
+    s.separate = true
+    assert valid_spec(s)
+    assert expected_outputs(s) == 2
+    s.facecam = true
+    assert expected_outputs(s) == 3
+}
+
+test "permission, one active session, stale stop without mutations" {
+    let take = new_take()
+    let start = take
+    assert begin(mut take, 1, default_spec(), false) == .ConfirmationRequired
+    assert take == start
+    assert begin(mut take, 0, default_spec(), true) == .StaleSession
+    assert begin(mut take, 1, default_spec(), true) == .Applied
+    assert take.phase == .Opening
+    let opening = take
+    assert begin(mut take, 2, default_spec(), true) == .Busy
+    assert request_stop(mut take, 2) == .StaleSession
+    assert take == opening
+}
+
+test "normal finalization" {
+    let t = new_take()
+    assert begin(mut t, 1, default_spec(), true) == .Applied
+    assert host_started(mut t, 1) == .Applied
+    assert t.phase == .Recording
+    assert host_finalizing(mut t, 1) == .Applied
+    assert host_finished(mut t, 1, good()) == .Applied
+    assert t.phase == .Complete
+    assert !t.preserve_partial
+    assert begin(mut t, 1, default_spec(), true) == .StaleSession
+    assert begin(mut t, 2, default_spec(), true) == .Applied
+    assert request_stop(mut t, 1) == .StaleSession
+}
+
+test "stop while opening never authorizes a late start" {
+    let t = new_take()
+    assert begin(mut t, 9, default_spec(), true) == .Applied
+    assert request_stop(mut t, 9) == .Applied
+    assert host_started(mut t, 9) == .WrongPhase
+    assert t.phase == .Stopping
+    assert request_stop(mut t, 9) == .WrongPhase
+    assert host_failed(mut t, 9, false) == .Applied
+    assert t.phase == .Failed
+    assert !t.preserve_partial
+}
+
+test "manual early stop with playable header evidence" {
+    let t = new_take()
+    assert begin(mut t, 11, default_spec(), true) == .Applied
+    assert host_started(mut t, 11) == .Applied
+    assert request_stop(mut t, 11) == .Applied
+    assert host_finalizing(mut t, 11) == .Applied
+    let r = good()
+    r.duration_ms = 250
+    assert host_finished(mut t, 11, r) == .Applied
+    assert t.phase == .Complete
+    assert t.stopped_by_user
+}
+
+test "partial incomplete MP4 and lost frames are not clean" {
+    let t = new_take()
+    assert begin(mut t, 1, default_spec(), true) == .Applied
+    assert host_started(mut t, 1) == .Applied
+    assert host_finalizing(mut t, 1) == .Applied
+    let bad = good()
+    bad.headers_ok = false
+    assert host_finished(mut t, 1, bad) == .Applied
+    assert t.phase == .NeedsReview
+    assert t.preserve_partial
+    assert begin(mut t, 2, default_spec(), true) == .Applied
+    assert host_started(mut t, 2) == .Applied
+    assert host_finalizing(mut t, 2) == .Applied
+    bad.headers_ok = true
+    bad.dropped_frames = 2
+    assert host_finished(mut t, 2, bad) == .Applied
+    assert t.phase == .NeedsReview
+}
+
+test "duplicate, wrong count, failed audio and early auto take" {
+    for i in 0..5 {
+        let t = new_take()
+        assert begin(mut t, 1, default_spec(), true) == .Applied
+        assert host_started(mut t, 1) == .Applied
+        assert host_finalizing(mut t, 1) == .Applied
+        let r = good()
+        if i == 0 { r.duplicates = true }
+        if i == 1 { r.unique_outputs = 2 }
+        if i == 2 { r.audio_ok = false }
+        if i == 3 { r.duration_ms = 10000 }
+        if i == 4 { r.complete_metrics = false }
+        assert host_finished(mut t, 1, r) == .Applied
+        assert t.phase == .NeedsReview
+        assert t.preserve_partial
+    }
+}
+
+test "host error preserves partial output and consumes a session id" {
+    let t = new_take()
+    assert begin(mut t, 7, default_spec(), true) == .Applied
+    assert host_failed(mut t, 6, true) == .StaleSession
+    assert host_failed(mut t, 7, true) == .Applied
+    assert t.preserve_partial
+    assert host_started(mut t, 7) == .WrongPhase
+    assert begin(mut t, 7, default_spec(), true) == .StaleSession
+    assert begin(mut t, 8, default_spec(), true) == .Applied
+    assert !t.preserve_partial
+}
+
+test "video admission bounded after a million arrivals" {
+    let q = video_budget()
+    for i in 0..1000000 {
+        let admitted = admit_video(mut q)
+        if i < 3 { assert admitted == .Accepted } else { assert admitted == .ReplacedOldest }
+        assert q.queued <= 3
+    }
+    assert q.queued == 3
+    assert q.discarded == 999997
+    assert consume_video(mut q)
+    assert consume_video(mut q)
+    assert consume_video(mut q)
+    assert !consume_video(mut q)
+    assert q.queued == 0
+}
+
+test "video discard count saturates" {
+    let q = VideoBudget { queued: 3, discarded: std.u64.MAX }
+    assert admit_video(mut q) == .ReplacedOldest
+    assert q.discarded == std.u64.MAX
+}

@@ -528,7 +528,7 @@
                   ' frames • ' +
                   count(f.audio_tracks) +
                   ' audio tracks' +
-                  (!f.exists ? ' • missing file' : ''),
+                  (!f.exists ? ' • missing file' : f.mp4_headers_ok === false ? ' • MP4 header check failed' : ''),
               )
               .join('\n') +
             '\n' +

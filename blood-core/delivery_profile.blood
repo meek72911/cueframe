@@ -1,0 +1,93 @@
+namespace cueframe_core
+
+// Non-authorizing delivery intent. Platform labels are user intentions, not
+// verified provider capability/auth. No URL, server, stream key or secret field.
+@derive(Copy,Eq)
+pub enum DeliveryTarget{Youtube,Kick,Custom}
+@derive(Copy,Eq)
+pub struct DeliveryProfile{
+    pub id:u64,
+    pub target:DeliveryTarget,
+    pub transport:Transport,
+    pub height:u32,
+    pub fps:u32,
+    pub bitrate_kbps:u32,
+    pub audio_kbps:u32,
+    pub keyframe_seconds:u32,
+}
+pub fn delivery_valid(p:DeliveryProfile)->bool{
+    p.id>0&&(p.height==720||p.height==1080)&&p.fps==30&&p.bitrate_kbps>=1000&&p.bitrate_kbps<=(if p.target==.Youtube{14000}else{8000})&&(p.audio_kbps==96||p.audio_kbps==128||p.audio_kbps==160||p.audio_kbps==192)&&p.keyframe_seconds==2
+}
+@derive(Copy,Eq)
+pub enum ProfileEdit{Applied,Stale,Invalid,Missing,Capacity,Exhausted}
+@derive(Copy,Eq)
+pub struct DeliveryProposal{pub revision:u64,pub ticket:u64,pub profile:DeliveryProfile}
+@derive(Copy,Eq)
+pub enum ProfileProposal{Proposed(DeliveryProposal),Missing,Stale,Exhausted}
+pub struct ProfileStore{
+    priv items:Vec<DeliveryProfile>,
+    priv chosen:Option<u64>,
+    priv revision:u64,
+    priv ticket:u64,
+    priv pending:Option<DeliveryProposal>,
+}
+pub fn new_profile_store()->ProfileStore{ProfileStore{items:[],chosen:.None,revision:0,ticket:0,pending:.None}}
+pub fn profile_revision(s:ProfileStore)->u64{s.revision}
+pub fn profile_count(s:ProfileStore)->u64{s.items.len()}
+pub fn profile_get(s:ProfileStore,id:u64)->Option<DeliveryProfile>{
+    for p in s.items{if p.id==id{return .Some(p)}};.None
+}
+pub fn profile_selected(s:ProfileStore)->Option<DeliveryProfile>{
+    if s.chosen is .Some(id){return profile_get(s,id)};.None
+}
+pub fn profile_upsert(mut s:ProfileStore,expected:u64,p:DeliveryProfile)->ProfileEdit{
+    if s.revision!=expected{return .Stale}
+    if s.revision==std.u64.MAX{return .Exhausted}
+    if !delivery_valid(p){return .Invalid}
+    let found=false
+    let next:Vec<DeliveryProfile>=[]
+    for old in s.items{
+        if old.id==p.id{next.push(p);found=true}else{next.push(old)}
+    }
+    if !found{
+        if next.len()>=4{return .Capacity}
+        next.push(p)
+    }
+    s.items=move next;s.pending=.None;s.revision+=1
+    .Applied
+}
+pub fn profile_remove(mut s:ProfileStore,expected:u64,id:u64)->ProfileEdit{
+    if s.revision!=expected{return .Stale}
+    if s.revision==std.u64.MAX{return .Exhausted}
+    if profile_get(s,id) is .None{return .Missing}
+    let next:Vec<DeliveryProfile>=[]
+    for p in s.items{if p.id!=id{next.push(p)}}
+    if s.chosen==.Some(id){s.chosen=.None}
+    s.items=move next;s.pending=.None;s.revision+=1
+    .Applied
+}
+pub fn profile_choose(mut s:ProfileStore,expected:u64,id:u64)->ProfileEdit{
+    if s.revision!=expected{return .Stale}
+    if s.revision==std.u64.MAX{return .Exhausted}
+    if profile_get(s,id) is .None{return .Missing}
+    s.chosen=.Some(id);s.pending=.None;s.revision+=1;.Applied
+}
+pub fn profile_propose(mut s:ProfileStore,expected:u64)->ProfileProposal{
+    if s.revision!=expected{return .Stale}
+    if s.ticket==std.u64.MAX{return .Exhausted}
+    let .Some(p)=profile_selected(s)else{return .Missing}
+    s.ticket+=1
+    let plan=DeliveryProposal{revision:s.revision,ticket:s.ticket,profile:p}
+    s.pending=.Some(plan)
+    .Proposed(plan)
+}
+@derive(Copy,Eq)
+pub enum RehearsalResult{Allowed(DeliveryProfile),Denied,Stale,Missing}
+pub fn profile_confirm_rehearsal(mut s:ProfileStore,expected:u64,ticket:u64,explicit:bool)->RehearsalResult{
+    if s.revision!=expected{return .Stale}
+    let .Some(p)=s.pending else{return .Missing}
+    if p.ticket!=ticket||p.revision!=expected{return .Stale}
+    s.pending=.None
+    if !explicit{return .Denied}
+    .Allowed(p.profile)
+}

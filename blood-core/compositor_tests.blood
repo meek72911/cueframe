@@ -1,0 +1,99 @@
+namespace cueframe_core
+
+fn surface(w:u64,h:u64)->SurfaceSize{SurfaceSize{width:w,height:h}}
+fn tile(x:i32,y:i32,w:u32,h:u32)->Rect{
+    Rect{x:x,y:y,width:w,height:h,crop_left:0,crop_top:0,crop_right:0,crop_bottom:0,opacity_permille:1000}
+}
+test "nearest-neighbor 2x upscale and exact opaque output"{
+    let src:Vec<u8>=[255,0,0,255,0,255,0,255]
+    let out=Vec.filled<u8>(32,0)
+    let .Composited(s)=compose_rgba8(src,surface(2,1),mut out,surface(4,2),tile(0,0,4,2),true) else{assert false}
+    assert s.touched==8&&s.skipped_transparent==0
+    for i in 0..8{
+        let red=i%4<2
+        assert out[i*4]==if red{255}else{0}
+        assert out[i*4+1]==if red{0}else{255}
+        assert out[i*4+3]==255
+    }
+}
+test "alpha and opacity, order, visibility and fully clipped layer"{
+    let red:Vec<u8>=[255,0,0,255]
+    let green:Vec<u8>=[0,255,0,128]
+    let out:Vec<u8>=[0,0,0,0]
+    let _=compose_rgba8(red,surface(1,1),mut out,surface(1,1),tile(0,0,1,1),true)
+    let _=compose_rgba8(green,surface(1,1),mut out,surface(1,1),tile(0,0,1,1),true)
+    assert out[0]==127&&out[1]==128&&out[2]==0&&out[3]==255
+    let rect=tile(0,0,1,1);rect.opacity_permille=500
+    let _=compose_rgba8(red,surface(1,1),mut out,surface(1,1),rect,true)
+    assert out[0]==191&&out[1]==64&&out[3]==255
+    let _=compose_rgba8(green,surface(1,1),mut out,surface(1,1),rect,false)
+    let _=compose_rgba8(green,surface(1,1),mut out,surface(1,1),tile(-1,0,1,1),true)
+    assert out[0]==191&&out[1]==64
+}
+test "negative origin and crop clip preserve source coordinate mapping"{
+    let src:Vec<u8>=[10,0,0,255,20,0,0,255,30,0,0,255,40,0,0,255]
+    let out=Vec.filled<u8>(16,0)
+    let r=tile(-1,0,4,1)
+    r.crop_left=1
+    r.crop_right=1
+    let .Composited(s)=compose_rgba8(src,surface(4,1),mut out,surface(4,1),r,true)else{assert false}
+    assert s.touched==2&&out[0]==20&&out[4]==30&&out[8]==0&&out[12]==0
+}
+test "invalid input leaves target unchanged, transparent source no writes"{
+    let src:Vec<u8>=[255,0,0,0]
+    let out:Vec<u8>=[44,33,22,11]
+    let r=tile(0,0,1,1)
+    assert compose_rgba8(src,surface(2,1),mut out,surface(1,1),r,true)is .Invalid
+    assert out[0]==44&&out[3]==11
+    let .Composited(s)=compose_rgba8(src,surface(1,1),mut out,surface(1,1),r,true)else{assert false}
+    assert s.touched==0&&s.skipped_transparent==1&&out[0]==44&&out[3]==11
+}
+@budget(max_heap_allocs:0)
+fn comp_no_alloc(src:[u8],mut dst:[u8])->CompositeResult{
+    compose_rgba8(src,surface(32,32),mut dst,surface(128,72),tile(0,0,128,72),true)
+}
+test "compositor kernel bounded and zero allocations"{
+    let src=Vec.filled<u8>(4096,255)
+    let dst=Vec.filled<u8>(36864,0)
+    let before=std.perf.heap_allocs()
+    let .Composited(s)=comp_no_alloc(src,mut dst)else{assert false}
+    assert std.perf.heap_allocs()==before&&s.touched==9216
+    assert dst[0]==255&&dst[36863]==255
+}
+pub fn bench_composite_720p(mut bench:std.perf.Bencher)->u64{
+    let src=Vec.filled<u8>(256*256*4,180)
+    let dst=Vec.filled<u8>(1280*720*4,0)
+    let sum:u64=0
+    while bench.step(){
+        let .Composited(s)=compose_rgba8(src,surface(256,256),mut dst,surface(1280,720),tile(0,0,1280,720),true)else{return 0}
+        sum=sum.wrapping_add(s.touched)
+    }
+    sum.black_box()
+}
+test "all 65536 source destination alpha pairs match unoptimized rational formula"{
+    let src=Vec.filled<u8>(256*256*4,0)
+    let dst=Vec.filled<u8>(256*256*4,0)
+    for a in 0..256{
+        for b in 0..256{
+            let i=(a*256+b)*4
+            src[i]=239;src[i+1]=7;src[i+2]=153;src[i+3]=a.to_u8()
+            dst[i]=11;dst[i+1]=208;dst[i+2]=90;dst[i+3]=b.to_u8()
+        }
+    }
+    let .Composited(stats)=compose_rgba8(src,surface(256,256),mut dst,surface(256,256),tile(0,0,256,256),true)else{assert false}
+    assert stats.touched==65280&&stats.skipped_transparent==256
+    for a in 0..256{
+        for b in 0..256{
+            let i=(a*256+b)*4
+            if a==0 {
+                assert dst[i]==11&&dst[i+1]==208&&dst[i+2]==90&&dst[i+3]==b.to_u8()
+            }else{
+                let den=a*255+b*(255-a)
+                assert dst[i].to_u64()==(239*a*255+11*b*(255-a)+den/2)/den
+                assert dst[i+1].to_u64()==(7*a*255+208*b*(255-a)+den/2)/den
+                assert dst[i+2].to_u64()==(153*a*255+90*b*(255-a)+den/2)/den
+                assert dst[i+3].to_u64()==(den+127)/255
+            }
+        }
+    }
+}

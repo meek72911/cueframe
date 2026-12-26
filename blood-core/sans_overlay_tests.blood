@@ -1,0 +1,11 @@
+namespace cueframe_core
+test "scalable sans actual alpha coverage and weights"{
+    let codes:Vec<u8>=[65,98,103,63];let color:Vec<u8>=[210,180,30,123];let .Some(size)=sans_overlay_size(codes,16,400,60,1)else{assert false;return};assert size.width==60&&size.height==33
+    let a=Vec.filled<u8>(size.width*size.height*4,99);let b=Vec.filled<u8>(a.len(),0);assert sans_overlay_rgba8(codes,16,400,60,1,color,mut a);assert sans_overlay_rgba8(codes,16,700,60,1,color,mut b)
+    let partial:u64=0;let opaque:u64=0;let sum_a:u64=0;let sum_b:u64=0;for i in 0..size.width*size.height{let at=i*4;let alpha=a[at+3];if alpha>0{assert a[at]==210&&a[at+1]==180&&a[at+2]==30}else{assert a[at]==0&&a[at+1]==0&&a[at+2]==0};if alpha>0&&alpha<123{partial+=1};if alpha==123{opaque+=1};sum_a+=alpha.to_u64();sum_b+=b[at+3].to_u64()};assert partial>10&&opaque>10&&sum_b>sum_a
+}
+test "scalable sans box alignment and refusal atomicity"{
+    let codes:Vec<u8>=[65];let c:Vec<u8>=[250,240,230,255];let a=Vec.filled<u8>(40*33*4,0);let b=Vec.filled<u8>(a.len(),0);assert sans_overlay_rgba8(codes,12,400,40,0,c,mut a);assert sans_overlay_rgba8(codes,12,400,40,2,c,mut b)
+    let left_count:u64=0;let right_count:u64=0;for y in 0..33{for x in 0..10{left_count+=a[(y*40+x)*4+3].to_u64();right_count+=b[(y*40+30+x)*4+3].to_u64()}};assert left_count>0&&right_count>0;assert a[(8*40+39)*4+3]==0&&b[(8*40)*4+3]==0
+    let raw=Vec.filled<u8>(a.len(),99);let bad:Vec<u8>=[128];assert !sans_overlay_rgba8(bad,12,400,40,0,c,mut raw);assert !sans_overlay_rgba8(codes,12,400,4,0,c,mut raw);assert !sans_overlay_rgba8(codes,12,500,40,0,c,mut raw);assert !sans_overlay_rgba8(codes,12,400,40,3,c,mut raw);for v in raw{assert v==99}
+}

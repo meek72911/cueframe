@@ -1,0 +1,42 @@
+namespace cueframe_core
+
+// One stereo gain automation fader; 48-kHz frames, fixed-point Q15.
+// Explicit mute always silences immediately. Unmute begins from zero.
+// Retarget begins at the current gain, not at the old start or old target.
+@derive(Copy, Eq)
+pub struct GainRamp {
+    pub start:u32,
+    pub target:u32,
+    pub current:u32,
+    pub elapsed:u64,
+    pub duration:u64,
+    pub muted:bool,
+}
+pub fn new_gain_ramp()->GainRamp{GainRamp{start:32768,target:32768,current:32768,elapsed:0,duration:0,muted:false}}
+fn ramp_valid(r:GainRamp)->bool{
+    r.start<=65536&&r.target<=65536&&r.current<=65536&&r.duration<=48000&&r.elapsed<=r.duration&&(!r.muted||r.current==0)
+}
+pub fn retarget_gain(mut r:GainRamp,gain:u32,frames:u64,muted:bool)->bool{
+    if !ramp_valid(r)||gain>65536||frames<1||frames>48000{return false}
+    if muted{
+        r.start=0;r.current=0;r.target=gain;r.elapsed=0;r.duration=0;r.muted=true
+    }else{
+        r.start=r.current;r.target=gain;r.elapsed=0;r.duration=frames;r.muted=false
+    }
+    true
+}
+pub fn apply_gain_ramp(mut r:GainRamp,samples:[i16],mut output:[i16])->bool{
+    if !ramp_valid(r)||samples.len()==0||samples.len()>8192||samples.len()%2!=0||samples.len()!=output.len(){return false}
+    for frame in 0..samples.len()/2{
+        if !r.muted&&r.elapsed<r.duration{
+            r.elapsed+=1
+            let delta=r.target.to_i64()-r.start.to_i64()
+            r.current=(r.start.to_i64()+delta*r.elapsed.to_i64()/r.duration.to_i64()).to_u32()
+        }
+        for side in 0..2{
+            let raw=if r.muted{0}else{samples[frame*2+side].to_i64()*r.current.to_i64()/32768}
+            output[frame*2+side]=std.num.clamp(raw,-32768,32767).to_i16()
+        }
+    }
+    true
+}

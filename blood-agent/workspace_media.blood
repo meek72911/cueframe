@@ -1,0 +1,71 @@
+namespace cueframe_agent
+// Canonical standard padded base64 only, exact decoded RGBA length, no escapes,
+// data URLs, whitespace or nonzero unused bits. Private local portable asset.
+fn b64_digit(b:u8)->Option<u64>{
+    if b>=65&&b<=90{return .Some((b-65).to_u64())}
+    if b>=97&&b<=122{return .Some((b-97).to_u64()+26)}
+    if b>=48&&b<=57{return .Some((b-48).to_u64()+52)}
+    if b==43{return .Some(62)};if b==47{return .Some(63)};.None
+}
+fn compact_rgba(c:std.json.Cursor,expected:u64)->Vec<u8> fails{std.json.Bad}{
+    if expected==0||expected>230400||expected%4!=0{fail bad_input()}
+    let raw=c.raw()?;let enc_len=((expected+2)/3)*4
+    if raw.len()!=enc_len+2||raw[0]!=34||raw[raw.len()-1]!=34{fail bad_input()}
+    let out=Vec.filled<u8>(expected,0);let i:u64=1;let at:u64=0
+    while i+3<raw.len()-1{
+        let .Some(a)=b64_digit(raw[i])else{fail bad_input()};let .Some(b)=b64_digit(raw[i+1])else{fail bad_input()}
+        let left=expected-at;if left<1{fail bad_input()};out[at]=((a<<2)|(b>>4)).to_u8();at+=1
+        if left==1{if raw[i+2]!=61||raw[i+3]!=61||(b&15)!=0||i+4!=raw.len()-1{fail bad_input()}}
+        else{let .Some(k)=b64_digit(raw[i+2])else{fail bad_input()};out[at]=(((b&15)<<4)|(k>>2)).to_u8();at+=1
+            if left==2{if raw[i+3]!=61||(k&3)!=0||i+4!=raw.len()-1{fail bad_input()}}
+            else{let .Some(d)=b64_digit(raw[i+3])else{fail bad_input()};out[at]=(((k&3)<<6)|d).to_u8();at+=1}
+        };i+=4
+    }
+    if at!=expected||i!=raw.len()-1{fail bad_input()};out
+}
+fn media_chroma(c:std.json.Cursor)->cueframe_core.ChromaKey fails{std.json.Bad}{
+    if !fields_match(c,["channel","threshold","softness","spill_permille"])?{fail bad_input()}
+    let channel=c.field("channel")?.as_str()?;if channel!="green"&&channel!="blue"{fail bad_input()}
+    let threshold=c.field("threshold")?.as_u64()?;let softness=c.field("softness")?.as_u64()?;let spill=c.field("spill_permille")?.as_u64()?
+    if threshold>255||softness>255||spill>1000{fail bad_input()}
+    let k=cueframe_core.ChromaKey{channel:if channel=="green"{.Green}else{.Blue},threshold:threshold.to_u32(),softness:softness.to_u32(),spill_permille:spill.to_u32()}
+    if !cueframe_core.valid_chroma_key(k){fail bad_input()};k
+}
+fn media_orientation(c:std.json.Cursor)->cueframe_core.MediaOrientation fails{std.json.Bad}{
+    if !fields_match(c,["quarter_turns","flip_x","flip_y","fit"])?||c.field("fit")?.as_str()?!="contain"{fail bad_input()}
+    let turns=c.field("quarter_turns")?.as_u64()?;if turns>3{fail bad_input()}
+    cueframe_core.MediaOrientation{turns:turns.to_u32(),flip_x:c.field("flip_x")?.as_bool()?,flip_y:c.field("flip_y")?.as_bool()?}
+}
+fn media_has_orientation(c:std.json.Cursor)->bool fails{std.json.Bad}{
+    fields_match(c,["id","size","rgba_b64","sampling","orientation"])?||fields_match(c,["id","size","rgba_b64","sampling","chroma","orientation"])?
+}
+fn media_has_key(c:std.json.Cursor)->bool fails{std.json.Bad}{
+    fields_match(c,["id","size","rgba_b64","sampling","chroma"])?||fields_match(c,["id","size","rgba_b64","sampling","chroma","orientation"])?
+}
+fn media_image_binding(store:cueframe_core.SceneStore,c:std.json.Cursor)->FixtureImage fails{std.json.Bad}{
+    let keyed=media_has_key(c)?;let oriented=media_has_orientation(c)?;
+    let extended=oriented||keyed||fields_match(c,["id","size","rgba_b64","sampling"])?;
+    if (if extended{let mode=c.field("sampling")?.as_str()?;mode!="nearest"&&mode!="linear"}else{!fields_match(c,["id","size","rgba_b64"])?})||c.field("id")?.as_u64()?!=100{fail bad_input()}
+    let .Some(source)=cueframe_core.find_source(store,100)else{fail bad_input()};if source.kind!=.Image{fail bad_input()}
+    let sz=c.field("size")?;if !fields_match(sz,["width","height"])?{fail bad_input()};let w=sz.field("width")?.as_u64()?;let h=sz.field("height")?.as_u64()?
+    if w<1||h<1||w>320||h>320||w*h>57600{fail bad_input()};let size=cueframe_core.SurfaceSize{width:w,height:h}
+    let original=compact_rgba(c.field("rgba_b64")?,w*h*4)?
+    let matte_pixels=if keyed{let k=media_chroma(c.field("chroma")?)?;let matte=Vec.filled<u8>(original.len(),0);if !cueframe_core.chroma_key_rgba8(original,mut matte,k){fail bad_input()};move matte}else{move original}
+    let pixels=if oriented{let o=media_orientation(c.field("orientation")?)?;let rotated=Vec.filled<u8>(matte_pixels.len(),0);if !cueframe_core.orient_media_rgba8(matte_pixels,size,mut rotated,o){fail bad_input()};move rotated}else{move matte_pixels}
+    let actual_size=if oriented{cueframe_core.oriented_size(size,media_orientation(c.field("orientation")?)?)}else{size}
+    if source.grade!=cueframe_core.neutral_grade(){let graded=Vec.filled<u8>(pixels.len(),0);if !cueframe_core.color_grade_rgba8(pixels,mut graded,source.grade){fail bad_input()};return FixtureImage{id:100,size:actual_size,rgba:move graded}}
+    FixtureImage{id:100,size:actual_size,rgba:move pixels}
+}
+fn compose_media_workspace_frame(c:std.json.Cursor,program:bool,resolution:u64)->RenderedFrame fails{std.json.Bad}{
+    if (resolution!=1&&resolution!=5)||!fields_match(c,["canvas","bindings","workspace"])?{fail bad_input()}
+    let canvas=fixture_size(c.field("canvas")?)?;if canvas.width!=128||canvas.height!=72{fail bad_input()}
+    let w=c.field("workspace")?;if !fields_match(w,["workspace_version","import","assets","text_mode","texts"])?||w.field("workspace_version")?.as_u64()?!=4{fail bad_input()}
+    let store=cueframe_core.new_scene_store();let _=project_import(mut store,w.field("import")?)?;let preview=cueframe_core.preview_scene(store);if cueframe_core.revision(store)!=1||preview==0||cueframe_core.program_scene(store)!=0{fail bad_input()}
+    let imgs=fixture_bindings(store,c.field("bindings")?,false)?;let total:u64=0;for i in 0..imgs.len(){if imgs[i].id==100||imgs[i].id==101{fail bad_input()};total+=imgs[i].rgba.len()}
+    let assets=w.field("assets")?;let .Some(a)=assets.next_elem()?else{fail bad_input()};let oriented=media_has_orientation(a)?;let linear=if oriented||media_has_key(a)?||fields_match(a,["id","size","rgba_b64","sampling"])?{a.field("sampling")?.as_str()?=="linear"}else{false};let image=media_image_binding(store,a)?;if assets.next_elem()?.is_some()||imgs.len()>=8{fail bad_input()};total+=image.rgba.len();imgs.push(move image)
+    let mode=w.field("text_mode")?.as_str()?;let texts=w.field("texts")?;if mode=="none"{if texts.next_elem()?.is_some()||cueframe_core.find_source(store,101).is_some(){fail bad_input()}}else if mode=="block"||mode=="sans"{
+        let .Some(t)=texts.next_elem()?else{fail bad_input()};let item=if mode=="block"{text_binding(store,t)?}else{sans_binding(store,t,resolution)?};if texts.next_elem()?.is_some()||imgs.len()>=8{fail bad_input()};total+=if mode=="sans"{item.rgba.len()/(resolution*resolution)}else{item.rgba.len()};imgs.push(move item)
+    }else{fail bad_input()};if total>262144{fail bad_input()}
+    if program{if cueframe_core.apply(mut store,1,[.TakePreview],true)!=.Applied{fail bad_input()}}
+    render_store_frame_media(store,imgs,canvas,preview,program,resolution,if linear{.Linear}else{.Nearest},if oriented{.Contain}else{.Stretch})?
+}

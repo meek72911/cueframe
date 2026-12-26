@@ -1,0 +1,95 @@
+namespace cueframe_core
+
+fn unity() -> Channel { Channel { gain_q15: 32768, muted: false } }
+
+test "mix clipping and signed peaks" {
+    let a: Vec<i16> = [1000,-1000,32767,-32768]
+    let b: Vec<i16> = [2000,-2000,1000,-1000]
+    let out: Vec<i16> = [0,0,0,0]
+    let .Mixed(s) = mix_stereo_pcm16(a,b,mut out,unity(),unity()) else { assert false }
+    assert out[0] == 3000
+    assert out[1] == -3000
+    assert out[2] == 32767
+    assert out[3] == -32768
+    assert s.frames == 2
+    assert s.peak_a == 32768
+    assert s.peak_b == 2000
+    assert s.peak_out == 32768
+    assert s.clipped_samples == 2
+}
+
+test "mute and half gain" {
+    let a: Vec<i16> = [1000,-1000,2000,-2000]
+    let b: Vec<i16> = [32000,-32000,30000,-30000]
+    let out: Vec<i16> = [0,0,0,0]
+    let half = Channel { gain_q15: 16384, muted: false }
+    let mute = Channel { gain_q15: 65536, muted: true }
+    let .Mixed(s) = mix_stereo_pcm16(a,b,mut out,half,mute) else { assert false }
+    assert out[0] == 500
+    assert out[1] == -500
+    assert out[2] == 1000
+    assert out[3] == -1000
+    assert s.peak_b == 0
+    assert s.clipped_samples == 0
+}
+
+test "reject odd mismatched and out-of-range gain before any writes" {
+    let a: Vec<i16> = [1,2,3]
+    let b: Vec<i16> = [1,2,3]
+    let out: Vec<i16> = [99,99,99]
+    assert mix_stereo_pcm16(a,b,mut out,unity(),unity()) is .Invalid
+    assert out[0] == 99 && out[1] == 99 && out[2] == 99
+    let x: Vec<i16> = [1,2]
+    let y: Vec<i16> = [1,2]
+    let z: Vec<i16> = [99,99]
+    let bad = Channel { gain_q15: 65537, muted: false }
+    assert mix_stereo_pcm16(x,y,mut z,bad,unity()) is .Invalid
+    assert z[0] == 99 && z[1] == 99
+    assert mix_stereo_pcm16(x,a,mut z,unity(),unity()) is .Invalid
+    assert z[0] == 99 && z[1] == 99
+}
+
+test "two maximum-size blocks maintain bounded deterministic results" {
+    let a = Vec.filled<i16>(8192,16384)
+    let b = Vec.filled<i16>(8192,-16384)
+    let out = Vec.filled<i16>(8192,0)
+    let .Mixed(s) = mix_stereo_pcm16(a,b,mut out,unity(),unity()) else { assert false }
+    assert s.frames == 4096
+    assert s.peak_a == 16384 && s.peak_b == 16384
+    assert s.peak_out == 0 && s.clipped_samples == 0
+    for v in out { assert v == 0 }
+    let doubled = Channel { gain_q15: 65536, muted: false }
+    let .Mixed(t) = mix_stereo_pcm16(a,b,mut out,doubled,Channel { gain_q15: 0, muted: true }) else { assert false }
+    assert t.peak_out == 32767 && t.clipped_samples == 8192
+}
+
+@budget(max_heap_allocs: 0)
+fn allocation_free(a: [i16], b: [i16], mut out: [i16]) -> MixResult {
+    mix_stereo_pcm16(a,b,mut out,unity(),unity())
+}
+
+test "mix inner block has zero heap allocations and stable result" {
+    let a = Vec.filled<i16>(8192,1024)
+    let b = Vec.filled<i16>(8192,-512)
+    let out = Vec.filled<i16>(8192,0)
+    let before = std.perf.heap_allocs()
+    let .Mixed(stats) = allocation_free(a,b,mut out) else { assert false }
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert stats.peak_out == 512
+    assert out[0] == 512
+    assert out[8191] == 512
+}
+
+pub fn bench_pcm16_4096_stereo(mut bench: std.perf.Bencher) -> u64 {
+    let a = Vec.filled<i16>(8192,1234)
+    let b = Vec.filled<i16>(8192,-512)
+    let out = Vec.filled<i16>(8192,0)
+    let channel = unity()
+    let sum: u64 = 0
+    while bench.step() {
+        let .Mixed(s) = mix_stereo_pcm16(a,b,mut out,channel,channel) else { return 0 }
+        sum = sum.wrapping_add(s.peak_out.to_u64()+out[0].to_u64())
+    }
+    sum.black_box()
+}

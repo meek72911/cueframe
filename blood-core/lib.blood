@@ -1,0 +1,177 @@
+namespace cueframe_core
+
+// First Blood-native control-plane slice. Pure state; no capture, disk, encoder,
+// network or credential capability. The trusted host owns permissions and session nonce.
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle,
+    Opening,
+    Recording,
+    Stopping,
+    Finalizing,
+    Complete,
+    NeedsReview,
+    Failed,
+}
+
+@derive(Copy, Eq)
+pub enum ResultCode {
+    Applied,
+    ConfirmationRequired,
+    InvalidSpec,
+    Busy,
+    StaleSession,
+    WrongPhase,
+}
+
+@derive(Copy, Eq)
+pub struct Spec {
+    pub height: u64,
+    pub fps: u64,
+    pub seconds: u64,
+    pub direct: bool,
+    pub facecam: bool,
+    pub separate: bool,
+    pub audio_inputs: u64,
+    pub mic_delay_ms: i64,
+}
+
+pub fn default_spec() -> Spec {
+    Spec { height: 720, fps: 30, seconds: 30, direct: false, facecam: false, separate: false, audio_inputs: 0, mic_delay_ms: 0 }
+}
+
+pub fn valid_spec(spec: Spec) -> bool {
+    if !(spec.height == 360 || spec.height == 720 || spec.height == 1080) { return false }
+    if spec.fps != 30 || spec.seconds < 1 || spec.seconds > 300 || spec.audio_inputs > 2 { return false }
+    if spec.mic_delay_ms < -500 || spec.mic_delay_ms > 500 { return false }
+    // Current known Direct path is one source and at most one sound device.
+    if spec.direct && (spec.facecam || spec.separate || spec.audio_inputs > 1 || spec.mic_delay_ms != 0) { return false }
+    true
+}
+
+pub fn expected_outputs(spec: Spec) -> u64 {
+    if spec.direct { return 1 }
+    if !spec.separate { return 1 }
+    if spec.facecam { return 3 }
+    2
+}
+
+@derive(Copy, Eq)
+pub struct Receipt {
+    pub unique_outputs: u64,
+    pub headers_ok: bool,
+    pub frames_ok: bool,
+    pub audio_ok: bool,
+    pub duration_ms: u64,
+    pub dropped_frames: u64,
+    pub duplicates: bool,
+    pub complete_metrics: bool,
+}
+
+@derive(Copy, Eq)
+pub struct Take {
+    pub phase: Phase,
+    pub last_id: u64,
+    pub spec: Spec,
+    pub stopped_by_user: bool,
+    pub preserve_partial: bool,
+}
+
+pub fn new_take() -> Take {
+    Take { phase: .Idle, last_id: 0, spec: default_spec(), stopped_by_user: false, preserve_partial: false }
+}
+
+pub fn active(phase: Phase) -> bool {
+    phase == .Opening || phase == .Recording || phase == .Stopping || phase == .Finalizing
+}
+
+pub fn begin(mut take: Take, id: u64, spec: Spec, locally_confirmed: bool) -> ResultCode {
+    if !locally_confirmed { return .ConfirmationRequired }
+    if !valid_spec(spec) { return .InvalidSpec }
+    if active(take.phase) { return .Busy }
+    if id == 0 || id <= take.last_id { return .StaleSession }
+    take.phase = .Opening
+    take.last_id = id
+    take.spec = spec
+    take.stopped_by_user = false
+    take.preserve_partial = false
+    .Applied
+}
+
+pub fn host_started(mut take: Take, id: u64) -> ResultCode {
+    if id != take.last_id || id == 0 { return .StaleSession }
+    if take.phase != .Opening { return .WrongPhase }
+    take.phase = .Recording
+    .Applied
+}
+
+pub fn request_stop(mut take: Take, id: u64) -> ResultCode {
+    if id != take.last_id || id == 0 { return .StaleSession }
+    if take.phase != .Opening && take.phase != .Recording { return .WrongPhase }
+    take.phase = .Stopping
+    take.stopped_by_user = true
+    .Applied
+}
+
+pub fn host_finalizing(mut take: Take, id: u64) -> ResultCode {
+    if id != take.last_id || id == 0 { return .StaleSession }
+    if take.phase != .Recording && take.phase != .Stopping { return .WrongPhase }
+    take.phase = .Finalizing
+    .Applied
+}
+
+// Header validation is a host result, not a codec-decoding promise. A low quality,
+// duplicate or partial output is kept for review, never reported as a clean take.
+pub fn host_finished(mut take: Take, id: u64, result: Receipt) -> ResultCode {
+    if id != take.last_id || id == 0 { return .StaleSession }
+    if take.phase != .Finalizing { return .WrongPhase }
+    let duration_good = result.duration_ms > 0 && result.duration_ms <= take.spec.seconds * 1000 + 5000 &&
+        (take.stopped_by_user || result.duration_ms + 500 >= take.spec.seconds * 1000)
+    let good = result.unique_outputs == expected_outputs(take.spec) && result.headers_ok &&
+        result.frames_ok && result.audio_ok && duration_good && result.dropped_frames == 0 &&
+        !result.duplicates && result.complete_metrics
+    take.phase = if good { .Complete } else { .NeedsReview }
+    take.preserve_partial = !good
+    .Applied
+}
+
+pub fn host_failed(mut take: Take, id: u64, partial_exists: bool) -> ResultCode {
+    if id != take.last_id || id == 0 { return .StaleSession }
+    if !active(take.phase) { return .WrongPhase }
+    take.phase = .Failed
+    take.preserve_partial = partial_exists
+    .Applied
+}
+
+@derive(Copy, Eq)
+pub enum Admission {
+    Accepted,
+    ReplacedOldest,
+}
+
+@derive(Copy, Eq)
+pub struct VideoBudget {
+    pub queued: u64,
+    pub discarded: u64,
+}
+
+// Queue admission accounting only. The host must implement actual ownership of
+// frames and release the oldest GPU/CPU frame when ReplacedOldest is returned.
+pub fn video_budget() -> VideoBudget {
+    VideoBudget { queued: 0, discarded: 0 }
+}
+
+pub fn admit_video(mut queue: VideoBudget) -> Admission {
+    if queue.queued < 3 {
+        queue.queued += 1
+        return .Accepted
+    }
+    if queue.discarded < std.u64.MAX { queue.discarded += 1 }
+    .ReplacedOldest
+}
+
+pub fn consume_video(mut queue: VideoBudget) -> bool {
+    if queue.queued == 0 { return false }
+    queue.queued -= 1
+    true
+}

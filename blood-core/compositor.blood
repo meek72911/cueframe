@@ -1,0 +1,76 @@
+namespace cueframe_core
+
+// Deterministic CPU reference composition, not GPU capture or graphics API.
+// RGBA8 straight-alpha, source-over, nearest-neighbor; destination crop is a
+// clipping window in the layer's own coordinate system (no re-scale on crop).
+@derive(Copy, Eq)
+pub struct SurfaceSize{
+    pub width:u64,
+    pub height:u64,
+}
+@derive(Copy, Eq)
+pub struct CompositeStats{
+    pub touched:u64,
+    pub skipped_transparent:u64,
+}
+@derive(Copy, Eq)
+pub enum CompositeResult{
+    Composited(CompositeStats),
+    Invalid,
+}
+fn valid_surface(size:SurfaceSize,length:u64)->bool{
+    if size.width==0||size.height==0||size.width>4096||size.height>4096{return false}
+    let pixels=size.width*size.height
+    pixels<=4_194_304&&pixels*4==length
+}
+fn blend_color(sc:u64,dc:u64,sa:u64,da:u64,den:u64)->u8{
+    ((sc*sa*255+dc*da*(255-sa)+den/2)/den).to_u8()
+}
+pub fn compose_rgba8(src:[u8],size:SurfaceSize,mut target:[u8],canvas:SurfaceSize,rect:Rect,visible:bool)->CompositeResult{
+    compose_rgba8_factor(src,size,mut target,canvas,rect,visible,1)
+}
+pub fn compose_scaled_rgba8(src:[u8],size:SurfaceSize,mut target:[u8],canvas:SurfaceSize,rect:Rect,visible:bool)->CompositeResult{
+    if canvas.width!=640||canvas.height!=360{return .Invalid}
+    compose_rgba8_factor(src,size,mut target,canvas,rect,visible,5)
+}
+fn compose_rgba8_factor(src:[u8],size:SurfaceSize,mut target:[u8],canvas:SurfaceSize,rect:Rect,visible:bool,factor:i64)->CompositeResult{
+    // Non-aliased input and destination are required by Blood borrow checking.
+    // All admission checks happen before output writes.
+    if !valid_surface(size,src.len())||!valid_surface(canvas,target.len())||!valid_rect(rect){return .Invalid}
+    let stats=CompositeStats{touched:0,skipped_transparent:0}
+    if !visible||rect.opacity_permille==0{return .Composited(stats)}
+    let x0=rect.x.to_i64()*factor
+    let y0=rect.y.to_i64()*factor
+    let left=std.num.max<i64>(0,x0+rect.crop_left.to_i64()*factor)
+    let top=std.num.max<i64>(0,y0+rect.crop_top.to_i64()*factor)
+    let right=std.num.min<i64>(canvas.width.to_i64(),x0+(rect.width.to_i64()-rect.crop_right.to_i64())*factor)
+    let bottom=std.num.min<i64>(canvas.height.to_i64(),y0+(rect.height.to_i64()-rect.crop_bottom.to_i64())*factor)
+    if left>=right||top>=bottom{return .Composited(stats)}
+    for y in top..bottom{
+        let sy=(y-y0).to_u64()*size.height/(rect.height.to_u64()*factor.to_u64())
+        for x in left..right{
+            let sx=(x-x0).to_u64()*size.width/(rect.width.to_u64()*factor.to_u64())
+            let si=(sy*size.width+sx)*4
+            let di=(y.to_u64()*canvas.width+x.to_u64())*4
+            let sa=(src[si+3].to_u64()*rect.opacity_permille.to_u64()+500)/1000
+            if sa==0{stats.skipped_transparent+=1;continue}
+            let da=target[di+3].to_u64()
+            if sa==255 || da==0 {
+                // Exact common opaque/empty-background fast path.
+                for c in 0..3{target[di+c]=src[si+c]}
+                target[di+3]=sa.to_u8()
+            }else if da==255{
+                // Simplified same integer rational, denominator 255*255.
+                for c in 0..3{
+                    target[di+c]=((src[si+c].to_u64()*sa+target[di+c].to_u64()*(255-sa)+127)/255).to_u8()
+                }
+            }else{
+                let den=sa*255+da*(255-sa)
+                for c in 0..3{target[di+c]=blend_color(src[si+c].to_u64(),target[di+c].to_u64(),sa,da,den)}
+                target[di+3]=((den+127)/255).to_u8()
+            }
+            stats.touched+=1
+        }
+    }
+    .Composited(stats)
+}

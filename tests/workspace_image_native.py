@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Actual native workspace asset composition and strict raw rejection."""
+import copy,hashlib,json,pathlib,subprocess,sys
+B=pathlib.Path(sys.argv[1]).resolve();calls=[]
+rect={'x':0,'y':0,'width':4,'height':4,'crop_left':0,'crop_top':0,'crop_right':0,'crop_bottom':0,'opacity_permille':1000}
+p={'schema_version':1,'scenes':[1],'sources':[{'id':100,'source_kind':'image','gain_centidb':0,'muted':False}],'layers':[{'id':1,'scene':1,'source':100,'order':0,'visible':True,'rect':rect}],'preview':1}
+rgba=[255,0,0,255,0,255,0,255,0,0,255,128,20,40,60,255]
+a={'id':100,'size':{'width':2,'height':2},'rgba':rgba};w={'canvas':{'width':4,'height':4},'bindings':[],'workspace':{'workspace_version':1,'import':{'expected_revision':0,'project':p},'assets':[a]}}
+expected=bytes(rgba[(y//2*2+x//2)*4+c] for y in range(4) for x in range(4) for c in range(4))
+def invoke(v,program=False):return subprocess.run([B,'compose-workspace-program-stdin' if program else 'compose-workspace-reference-stdin'],input=(v if isinstance(v,str) else json.dumps(v,separators=(',',':'))).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=5)
+for program in [False,True]:
+ r=invoke(w,program);assert r.returncode==0,r.stderr;out=json.loads(r.stdout);assert bytes(out['rgba'])==expected;calls.append('exact native '+('program' if program else 'preview'))
+def reject(label,change):
+ x=copy.deepcopy(w);change(x);r=invoke(x);assert r.returncode!=0 and r.stdout==b'',label;calls.append(label)
+reject('no missing asset',lambda x:x['workspace'].update(assets=[]));reject('no extra asset',lambda x:x['workspace']['assets'].append(a));reject('no asset different ID',lambda x:x['workspace']['assets'][0].update(id=101));reject('no host substitute binding',lambda x:x['bindings'].append(a));reject('no open source of different kind',lambda x:x['workspace']['import']['project']['sources'][0].update(source_kind='display'));reject('no path or external metadata',lambda x:x['workspace']['assets'][0].update(path='synthetic.png'));reject('no extra RGBA',lambda x:x['workspace']['assets'][0]['rgba'].append(0));reject('no missing RGBA',lambda x:x['workspace']['assets'][0]['rgba'].pop());reject('no nonbyte RGBA',lambda x:x['workspace']['assets'][0]['rgba'].__setitem__(0,256));reject('no oversized dimensions',lambda x:x['workspace']['assets'][0]['size'].update(width=41));reject('no unknown version',lambda x:x['workspace'].update(workspace_version=2));large=copy.deepcopy(w);large['workspace']['assets'][0].update(size={'width':40,'height':40},rgba=[19,123,205,255]*1600);r=invoke(large);assert r.returncode==0 and json.loads(r.stdout)['rgba']==[19,123,205,255]*16;calls.append('max 40 by 40 exact native input');r=invoke(json.dumps(w).replace('"workspace_version": 1','"workspace_version": 1, "workspace_version": 1'));assert r.returncode!=0 and not r.stdout;calls.append('raw duplicate refusal');print(json.dumps({'passed':len(calls),'checks':calls,'native_expected_sha256':hashlib.sha256(expected).hexdigest(),'scope':'explicit supplied local synthetic thumbnail bytes, bounded native composition only'},indent=2))

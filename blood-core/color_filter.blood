@@ -1,0 +1,26 @@
+namespace cueframe_core
+
+// Deterministic straight RGBA8 source-color grade: saturation around integer
+// Rec.709-like luma, contrast around digital half-scale, then additive lift.
+// Parameters are permille 0..2000, neutral 1000. No gamma or HDR claim.
+@derive(Copy, Eq)
+pub struct ColorGrade {pub saturation:u32,pub contrast:u32,pub lift:u32}
+pub fn neutral_grade()->ColorGrade{ColorGrade{saturation:1000,contrast:1000,lift:1000}}
+pub fn valid_grade(g:ColorGrade)->bool{g.saturation<=2000&&g.contrast<=2000&&g.lift<=2000}
+fn round_grade(v:i64,d:i64)->i64{if v<0{-((-v+d/2)/d)}else{(v+d/2)/d}}
+fn u8grade(v:i64)->u8{std.num.min<i64>(255,std.num.max<i64>(0,v)).to_u8()}
+pub fn color_grade_rgba8(src:[u8],mut dst:[u8],grade:ColorGrade)->bool{
+    if src.len()==0||src.len()!=dst.len()||src.len()%4!=0||src.len()>4_194_304*4||grade.saturation>2000||grade.contrast>2000||grade.lift>2000{return false}
+    let sat=grade.saturation.to_i64();let con=grade.contrast.to_i64();let lift=round_grade((grade.lift.to_i64()-1000)*255,1000)
+    for px in 0..src.len()/4{
+        let i=px*4
+        let y=(2126*src[i].to_i64()+7152*src[i+1].to_i64()+722*src[i+2].to_i64()+5000)/10000
+        for c in 0..3{
+            let saturated=y+round_grade((src[i+c].to_i64()-y)*sat,1000)
+            let contrasted=round_grade((2*saturated-255)*con+255*1000,2000)
+            dst[i+c]=u8grade(contrasted+lift)
+        }
+        dst[i+3]=src[i+3]
+    }
+    true
+}

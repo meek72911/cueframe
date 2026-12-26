@@ -1,0 +1,183 @@
+name: Cueframe latest Blood local synthetic Windows verification
+on:
+  # Specific owner-approved source + workflow branch update runs this gate.
+  # workflow_dispatch alone cannot start a new workflow absent from default.
+  push:
+    branches: [blood-control-port]
+    paths:
+      - .github/workflows/blood-windows-native.yml
+permissions:
+  contents: read
+concurrency:
+  group: cueframe-blood-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: ${{ github.ref == 'refs/heads/blood-control-port' }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_CPU: generic
+      NO_COLOR: '1'
+      RUSTUP_TOOLCHAIN: 1.90.0-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1; existing pinned workflow
+        with:
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Verify frozen source checkout bytes
+        run: |
+          git config core.autocrlf false
+          git -c core.autocrlf=false checkout-index --force --all
+          if ($LASTEXITCODE) { throw 'Source readback failed' }
+          python tests/windows_verify_source.py
+          if ($LASTEXITCODE) { throw 'Source manifest mismatch' }
+          $out=Join-Path $env:RUNNER_TEMP 'cueframe-blood-proof'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          "CUEFRAME_PROOF=$out" >> $env:GITHUB_ENV
+      - name: Official Microsoft x64 SDK and MSVC / Clang environment
+        run: |
+          $ErrorActionPreference='Stop'
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Official MSVC x64 Desktop C++ tools missing' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($key in @('INCLUDE','LIB','LIBPATH','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir','UCRTVersion')) {
+            $v=[Environment]::GetEnvironmentVariable($key)
+            if ($v) { "$key=$v" >> $env:GITHUB_ENV }
+          }
+          foreach ($p in ($env:PATH -split ';')) { if ($p -and (Test-Path -LiteralPath $p)) { $p >> $env:GITHUB_PATH } }
+          foreach ($exe in @('cl.exe','link.exe','clang.exe','lld-link.exe','rc.exe','dumpbin.exe')) { Get-Command $exe -ErrorAction Stop | Out-Null }
+          $libs=@('kernel32.lib','synchronization.lib','bcrypt.lib','ws2_32.lib','legacy_stdio_definitions.lib','msvcrt.lib','ucrt.lib','vcruntime.lib')
+          foreach ($lib in $libs) {
+            $hits=@($env:LIB -split ';' | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ $lib)) })
+            if ($hits.Count -lt 1) { throw "Official SDK/CRT library missing: $lib" }
+          }
+          @{runner='windows-2025';official_x64_sdk_crt_libraries=$libs;all_present=$true;clang=(& clang.exe --version | Select-Object -First 1);sdk=$env:WindowsSDKVersion} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:CUEFRAME_PROOF 'sdk-proof.json')
+      - name: Official Blood 0.0.23 Windows x64 release with pinned SHA256
+        run: |
+          $ErrorActionPreference='Stop'
+          $file=Join-Path $env:RUNNER_TEMP 'blood-0.0.23-windows-x86_64.zip'
+          $dir=Join-Path $env:RUNNER_TEMP 'blood-0.0.23'
+          $expected='5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc'
+          $release=Invoke-RestMethod 'https://api.github.com/repos/anomalyco/blood/releases/tags/v0.0.23'
+          $asset=@($release.assets | Where-Object { $_.name -eq 'blood-0.0.23-windows-x86_64.zip' })
+          if ($asset.Count -ne 1 -or $asset[0].digest -ne "sha256:$expected") { throw 'Unexpected official Blood release asset digest' }
+          Invoke-WebRequest -Uri $asset[0].browser_download_url -OutFile $file
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() -ne $expected) { throw 'Blood archive checksum mismatch' }
+          Expand-Archive -LiteralPath $file -DestinationPath $dir
+          $compiler=@(Get-ChildItem -Path $dir -File -Filter blood.exe -Recurse)
+          $store=@(Get-ChildItem -Path $dir -Directory -Filter std-store -Recurse)
+          if ($compiler.Count -ne 1 -or $store.Count -ne 1) { throw 'Expected exact official Blood and standard-store paths' }
+          $compiler[0].DirectoryName >> $env:GITHUB_PATH
+          "BLOOD_STD_STORE=$($store[0].FullName)" >> $env:GITHUB_ENV
+      - name: Official pinned Rust MSVC host
+        run: |
+          rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Official pinned Rust install failed' }
+          $rust=rustc -vV | Out-String
+          if ($LASTEXITCODE -or $rust -notmatch 'release: 1\.90\.0' -or $rust -notmatch 'host: x86_64-pc-windows-msvc') { throw 'Wrong Rust version or ABI' }
+          $rust
+          cargo --version
+      - name: Native Blood checks, tests and actual MSVC PE build
+        run: |
+          $version=blood --version | Out-String
+          if ($LASTEXITCODE -or $version -notmatch '0\.0\.23') { throw 'Wrong Blood version' }
+          blood check
+          if ($LASTEXITCODE) { throw 'Blood check failed' }
+          blood lint
+          if ($LASTEXITCODE) { throw 'Blood lint failed' }
+          blood test --release --engine native
+          if ($LASTEXITCODE) { throw 'Blood native tests failed' }
+          blood build cueframe_agent.main --target x86_64-pc-windows-msvc -o (Join-Path $env:CUEFRAME_PROOF 'cueframe-core.exe')
+          if ($LASTEXITCODE) { throw 'Native Blood Windows MSVC build failed' }
+          $core=Join-Path $env:CUEFRAME_PROOF 'cueframe-core.exe'
+          if (!(Test-Path -LiteralPath $core -PathType Leaf)) { throw 'Native PE output missing' }
+          $info=& $core info | Out-String
+          if ($LASTEXITCODE) { throw 'Native Blood info failed' }
+          $info | ConvertFrom-Json | Out-Null
+          $info | Set-Content -Encoding utf8 (Join-Path $env:CUEFRAME_PROOF 'blood-info.json')
+          "CUEFRAME_CORE_BIN=$core" >> $env:GITHUB_ENV
+      - name: Native Rust x64 MSVC host and tests (no upstream device integration)
+        run: |
+          Remove-Item Env:ISOCAST_TEST_BIN -ErrorAction SilentlyContinue
+          Remove-Item Env:ISOCAST_TEST_RECORD -ErrorAction SilentlyContinue
+          cargo test --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust native tests failed' }
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust x64 MSVC link failed' }
+          $hostfile=Join-Path $env:CUEFRAME_PROOF 'cueframe.exe'
+          Copy-Item -LiteralPath 'target\x86_64-pc-windows-msvc\release\cueframe.exe' -Destination $hostfile -ErrorAction Stop
+          "CUEFRAME_BIN=$hostfile" >> $env:GITHUB_ENV
+          # The unchanged owned acceptance scripts expect this exact binary path.
+          New-Item -ItemType Directory -Path 'target/release' -Force | Out-Null
+          Copy-Item -LiteralPath $hostfile -Destination 'target/release/cueframe.exe' -ErrorAction Stop
+          if ((Get-FileHash -Algorithm SHA256 $hostfile).Hash -ne (Get-FileHash -Algorithm SHA256 'target/release/cueframe.exe').Hash) { throw 'Host acceptance binary differs from verified PE' }
+
+      - name: Verify linked PE64, hashes and imported DLL names
+        run: |
+          $out=$env:CUEFRAME_PROOF
+          python tests/windows_pe_proof.py $out
+          if ($LASTEXITCODE) { throw 'PE header gate failed' }
+          $receipt=foreach ($file in @('cueframe-core.exe','cueframe.exe')) {
+            $path=Join-Path $out $file
+            $sig=(Get-AuthenticodeSignature -LiteralPath $path).Status.ToString()
+            if ($sig -ne 'NotSigned') { throw "Unexpected signature status for $file" }
+            $deps=@(& dumpbin.exe /dependents $path | ForEach-Object { if ($_ -match '^\s+([A-Za-z0-9._-]+\.dll)\s*$') { $Matches[1] } })
+            if ($LASTEXITCODE -or $deps.Count -lt 1) { throw "Import inspection failed for $file" }
+            @{file=$file;authenticode=$sig;imports=$deps}
+          }
+          @{files=@($receipt)} | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $out 'pe-imports.json')
+      - name: Pinned synthetic acceptance dependencies and runner Edge
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: mcp==1.29.0 playwright==1.62.0 Pillow==13.0.0 jsonschema==4.26.0 psutil==7.2.2
+          if ($LASTEXITCODE) { throw 'Pinned top-level acceptance dependencies failed' }
+          $wheels=Join-Path $env:RUNNER_TEMP 'cueframe-ffmpeg-wheel'
+          New-Item -ItemType Directory -Path $wheels -ErrorAction Stop | Out-Null
+          python -m pip download --disable-pip-version-check --only-binary=:all: --no-deps --dest $wheels imageio-ffmpeg==0.6.0
+          if ($LASTEXITCODE) { throw 'Pinned FFmpeg wheel download failed' }
+          $wheel=Join-Path $wheels 'imageio_ffmpeg-0.6.0-py3-none-win_amd64.whl'
+          $expected='02fa47c83703c37df6bfe4896aab339013f62bf02c5ebf2dce6da56af04ffc0a'
+          if (!(Test-Path -LiteralPath $wheel -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $wheel).Hash.ToLowerInvariant() -ne $expected) { throw 'Official PyPI Windows FFmpeg wheel hash differs' }
+          python -m pip install --disable-pip-version-check --no-index --no-deps $wheel
+          if ($LASTEXITCODE) { throw 'Verified local wheel install failed' }
+          $ffmpeg=python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          if ($LASTEXITCODE -or !(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) { throw 'Pinned FFmpeg executable unavailable' }
+          "FFMPEG_EXECUTABLE=$ffmpeg" >> $env:GITHUB_ENV
+          $edge=Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
+          if (!(Test-Path -LiteralPath $edge -PathType Leaf)) { throw 'Expected official Windows runner Edge installation missing' }
+          "CHROMIUM_EXECUTABLE=$edge" >> $env:GITHUB_ENV
+          @{browser='runner Microsoft Edge';product_version=(Get-Item -LiteralPath $edge).VersionInfo.ProductVersion;ffmpeg_wheel_sha256=$expected;ffmpeg_exe_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $ffmpeg).Hash.ToLowerInvariant();python='3.12';scope='pinned top-level dependencies; transitive versions not fully locked'} | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:CUEFRAME_PROOF 'browser-proof.json')
+      - name: Actual latest native local synthetic verification
+        run: |
+          python tests/windows_latest_acceptance.py $env:CUEFRAME_PROOF
+          if ($LASTEXITCODE) { throw 'Latest actual native synthetic acceptance failed' }
+      - name: Preserve allowlisted exact proof only (partial receipts do not make CI green)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Cueframe-latest-Windows-x64-unsigned-synthetic-proof
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/cueframe-blood-proof/cueframe-core.exe
+            ${{ runner.temp }}/cueframe-blood-proof/cueframe.exe
+            ${{ runner.temp }}/cueframe-blood-proof/sdk-proof.json
+            ${{ runner.temp }}/cueframe-blood-proof/pe-proof.json
+            ${{ runner.temp }}/cueframe-blood-proof/pe-imports.json
+            ${{ runner.temp }}/cueframe-blood-proof/blood-info.json
+            ${{ runner.temp }}/cueframe-blood-proof/browser-proof.json
+            ${{ runner.temp }}/cueframe-blood-proof/latest-smoke.json
+            ${{ runner.temp }}/cueframe-blood-proof/latest-collections.png
+            ${{ runner.temp }}/cueframe-blood-proof/latest-locked.png
+            ${{ runner.temp }}/cueframe-blood-proof/latest-native-photo.png
+            ${{ runner.temp }}/cueframe-blood-proof/latest-wipe.png
+            ${{ runner.temp }}/cueframe-blood-proof/latest-synthetic-program.mkv
+            ${{ runner.temp }}/cueframe-blood-proof/latest-synthetic-timing.json

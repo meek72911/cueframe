@@ -1,0 +1,231 @@
+namespace cueframe_agent
+
+struct FixtureImage{
+    id:u64,
+    size:cueframe_core.SurfaceSize,
+    rgba:Vec<u8>,
+}
+// CLI reference adapter uses actual SceneStore edits, validates typed geometry,
+// and composites only supplied synthetic in-memory pixels. No device or paths.
+fn fixture_size(c:std.json.Cursor)->cueframe_core.SurfaceSize fails{std.json.Bad}{
+    if !fields_match(c,["width","height"])?{fail bad_input()}
+    let w=c.field("width")?.as_u64()?
+    let h=c.field("height")?.as_u64()?
+    if w==0||h==0||w>128||h>128||w*h>16384{fail bad_input()}
+    cueframe_core.SurfaceSize{width:w,height:h}
+}
+pub fn compose_reference(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["canvas","sources","layers"])?{fail bad_input()}
+    let canvas=fixture_size(c.field("canvas")?)?
+    let srcs=c.field("sources")?
+    let imgs:Vec<FixtureImage>=[]
+    let edits:Vec<cueframe_core.Edit>=[]
+    edits.push(.AddScene(1))
+    let total:u64=0
+    while srcs.next_elem()? is .Some(row){
+        if imgs.len()>=8||!fields_match(row,["id","size","rgba"])?{fail bad_input()}
+        let id=row.field("id")?.as_u64()?
+        let size=fixture_size(row.field("size")?)?
+        let len=size.width*size.height*4
+        if total+len>16384{fail bad_input()}
+        total+=len
+        let rgba:Vec<u8>=[]
+        let arr=row.field("rgba")?
+        while arr.next_elem()? is .Some(v){
+            let n=v.as_u64()?
+            if n>255||rgba.len()>=len{fail bad_input()}
+            rgba.push(n.to_u8())
+        }
+        if rgba.len()!=len{fail bad_input()}
+        edits.push(.AddSource(cueframe_core.Source{id:id,kind:.Image,grade:cueframe_core.neutral_grade(),audio:cueframe_core.Audio{gain_centidb:0,muted:false}}))
+        imgs.push(FixtureImage{id:id,size:size,rgba:move rgba})
+    }
+    let layers=c.field("layers")?
+    let n:u64=0
+    while layers.next_elem()? is .Some(row){
+        if n>=8||!fields_match(row,["id","source","order","rect","visible"])?{fail bad_input()}
+        let order=row.field("order")?.as_u64()?
+        if order>=512{fail bad_input()}
+        let l=cueframe_core.Layer{id:row.field("id")?.as_u64()?,scene:1,source:row.field("source")?.as_u64()?,order:order.to_u16(),
+            rect:rect_from(row.field("rect")?)?,visible:row.field("visible")?.as_bool()?}
+        edits.push(.AddLayer(l))
+        n+=1
+    }
+    edits.push(.Stage(1))
+    let store=cueframe_core.new_scene_store()
+    if cueframe_core.apply(mut store,0,edits,false)!=.Applied{fail bad_input()}
+    render_store(store,imgs,canvas,1,false)?
+}
+
+pub fn compose_project_reference(c:std.json.Cursor)->str fails{std.json.Bad}{
+    compose_project_reference_mode(c,false)?
+}
+
+// Explicit local synthetic take only, with an actual immutable Blood program
+// snapshot. No stream, capture, device, file, credential or permission API.
+pub fn compose_program_reference(c:std.json.Cursor)->str fails{std.json.Bad}{
+    compose_project_reference_mode(c,true)?
+}
+
+fn compose_project_reference_mode(c:std.json.Cursor,program:bool)->str fails{std.json.Bad}{
+    frame_json(compose_project_frame(c,program,1)?,program)
+}
+fn compose_project_frame(c:std.json.Cursor,program:bool,resolution:u64)->RenderedFrame fails{std.json.Bad}{
+    if !fields_match(c,["canvas","bindings","import"])?{fail bad_input()}
+    let canvas=fixture_size(c.field("canvas")?)?
+    let store=cueframe_core.new_scene_store()
+    let _=project_import(mut store,c.field("import")?)?
+    let preview=cueframe_core.preview_scene(store)
+    if cueframe_core.revision(store)!=1||preview==0||cueframe_core.program_scene(store)!=0{fail bad_input()}
+    let imgs=fixture_bindings(store,c.field("bindings")?,false)?
+    if program {
+        if cueframe_core.apply(mut store,1,[.TakePreview],true)!=.Applied{fail bad_input()}
+    }
+    render_store_frame(store,imgs,canvas,preview,program,resolution)?
+}
+
+// Frozen Program uses its own source descriptors, never the later mutable draft.
+fn fixture_source(store:cueframe_core.SceneStore,id:u64,program:bool)->Option<cueframe_core.Source>{
+    if !program{return cueframe_core.find_source(store,id)}
+    for i in 0..cueframe_core.program_source_count(store){
+        let .Some(source)=cueframe_core.program_source_at(store,i) else {return .None}
+        if source.id==id{return .Some(source)}
+    }
+    .None
+}
+fn fixture_bindings(store:cueframe_core.SceneStore,c:std.json.Cursor,program:bool)->Vec<FixtureImage> fails{std.json.Bad}{
+    let imgs:Vec<FixtureImage>=[]
+    append_bindings(store,c,program,mut imgs)?
+    imgs
+}
+fn append_bindings(store:cueframe_core.SceneStore,c:std.json.Cursor,program:bool,mut imgs:Vec<FixtureImage>) fails{std.json.Bad}{
+    let rows=c
+    let seen:Vec<u64>=[]
+    let total:u64=0
+    for i in 0..imgs.len(){seen.push(imgs[i].id);total+=imgs[i].rgba.len()}
+    while rows.next_elem()? is .Some(row){
+        if imgs.len()>=8||!fields_match(row,["id","size","rgba"])?{fail bad_input()}
+        let id=row.field("id")?.as_u64()?
+        if seen.contains(id){fail bad_input()}
+        let .Some(source)=fixture_source(store,id,program)else{fail bad_input()}
+        if source.kind==.Microphone||source.kind==.SystemAudio||source.kind==.AppAudio{fail bad_input()}
+        seen.push(id)
+        let size=fixture_size(row.field("size")?)?
+        let len=size.width*size.height*4
+        if total+len>16384{fail bad_input()}
+        total+=len
+        let rgba:Vec<u8>=[]
+        let arr=row.field("rgba")?
+        while arr.next_elem()? is .Some(v){
+            let n=v.as_u64()?
+            if n>255||rgba.len()>=len{fail bad_input()}
+            rgba.push(n.to_u8())
+        }
+        if rgba.len()!=len{fail bad_input()}
+        if source.grade!=cueframe_core.neutral_grade(){
+            let graded=Vec.filled<u8>(rgba.len(),0)
+            if !cueframe_core.color_grade_rgba8(rgba,mut graded,source.grade){fail bad_input()}
+            imgs.push(FixtureImage{id:id,size:size,rgba:move graded})
+        }else{imgs.push(FixtureImage{id:id,size:size,rgba:move rgba})}
+    }
+}
+
+pub fn local_studio_render(store:cueframe_core.SceneStore,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["target","canvas","bindings"])?{fail bad_input()}
+    let name=c.field("target")?.as_str()?
+    if name!="preview"&&name!="program"{fail bad_input()}
+    let program=name=="program"
+    let scene=if program{cueframe_core.program_scene(store)}else{cueframe_core.preview_scene(store)}
+    if scene==0{fail bad_input()}
+    let canvas=fixture_size(c.field("canvas")?)?
+    let imgs=fixture_bindings(store,c.field("bindings")?,program)?
+    render_store(store,imgs,canvas,scene,program)?
+}
+
+struct RenderedFrame{pixels:Vec<u8>,canvas:cueframe_core.SurfaceSize,touched:u64,scene:u64}
+fn render_store(store:cueframe_core.SceneStore,imgs:Vec<FixtureImage>,canvas:cueframe_core.SurfaceSize,preview:u64,program:bool)->str fails{std.json.Bad}{
+    frame_json(render_store_frame(store,imgs,canvas,preview,program,1)?,program)
+}
+fn render_store_frame(store:cueframe_core.SceneStore,imgs:Vec<FixtureImage>,logical:cueframe_core.SurfaceSize,preview:u64,program:bool,resolution:u64)->RenderedFrame fails{std.json.Bad}{
+    render_store_frame_media(store,imgs,logical,preview,program,resolution,.Nearest,.Stretch)?
+}
+@derive(Copy,Eq)
+enum MediaSampling{Nearest,Linear}
+@derive(Copy,Eq)
+enum MediaFit{Stretch,Contain}
+fn render_store_frame_media(store:cueframe_core.SceneStore,imgs:Vec<FixtureImage>,logical:cueframe_core.SurfaceSize,preview:u64,program:bool,resolution:u64,sampling:MediaSampling,fit:MediaFit)->RenderedFrame fails{std.json.Bad}{
+    if resolution!=1&&(resolution!=5||logical.width!=128||logical.height!=72){fail bad_input()}
+    let canvas=cueframe_core.SurfaceSize{width:logical.width*resolution,height:logical.height*resolution}
+    let output=Vec.filled<u8>(canvas.width*canvas.height*4,0)
+    let touched:u64=0
+    // Sort by typed painter order rather than untrusted input list order.
+    let count=if program{cueframe_core.program_layer_count(store)}else{cueframe_core.layer_count(store)}
+    if program && cueframe_core.program_scene(store)!=preview{fail bad_input()}
+    let visible_count:u64=0
+    for i in 0..count{
+        let item=if program{cueframe_core.program_layer_at(store,i)}else{cueframe_core.layer_at(store,i)}
+        let .Some(l)=item else{fail bad_input()}
+        if l.scene==preview&&l.visible{visible_count+=1}
+    }
+    if visible_count>16{fail bad_input()}
+    for order in 0..512{
+        for i in 0..count{
+            let item=if program{cueframe_core.program_layer_at(store,i)}else{cueframe_core.layer_at(store,i)}
+            let .Some(l)=item else{fail bad_input()}
+            if l.scene!=preview||l.order.to_u64()!=order||!l.visible{continue}
+            let found=for j in 0..imgs.len(){
+                if imgs[j].id==l.source{
+                    let geometry:Option<cueframe_core.Rect>=if fit==.Contain&&l.source==100{cueframe_core.fit_media_rect(l.rect,imgs[j].size)}else{.Some(l.rect)}
+                    let .Some(r)=geometry else {break true}
+                    let result=if sampling==.Linear&&l.source==100{cueframe_core.compose_media_linear_rgba8(imgs[j].rgba,imgs[j].size,mut output,canvas,r,l.visible,resolution)}else if resolution==1{cueframe_core.compose_rgba8(imgs[j].rgba,imgs[j].size,mut output,canvas,r,l.visible)}else{cueframe_core.compose_scaled_rgba8(imgs[j].rgba,imgs[j].size,mut output,canvas,r,l.visible)}
+                    let .Composited(s)=result else{fail bad_input()}
+                    touched+=s.touched
+                    break true
+                }
+            }else{false}
+            if !found{fail bad_input()}
+        }
+    }
+    RenderedFrame{pixels:move output,canvas:canvas,touched:touched,scene:preview}
+}
+fn frame_json(frame:RenderedFrame,program:bool)->str{
+    let data="["
+    for i in 0..frame.pixels.len(){
+        if i>0{data.push(",")}
+        let v=frame.pixels[i].to_u64()
+        data.push("$v")
+    }
+    data.push("]")
+    let w=frame.canvas.width;let h=frame.canvas.height;let touched=frame.touched;let preview=frame.scene
+    let scope=if program{"cpu_program_reference_only"}else{"cpu_reference_only"}
+    "{\"ok\":true,\"width\":$w,\"height\":$h,\"rgba\":$data,\"touched\":$touched,\"pixel_format\":\"straight_rgba8\",\"scope\":\"$scope\",\"preview_scene\":$preview}"
+}
+
+// Dedicated persistent synthetic Program frame stream. One strict bounded
+// NDJSON request/response per line; no external operations, no file IO.
+pub fn program_fixture_stream() needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096)
+    let line=std.bytes.Bytes.with_capacity(4096)
+    let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let out=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let text=line.to_str()?
+                        let _=std.json.decode_value_bytes(text,32)?
+                        compose_program_reference(std.json.Cursor.new(text))?
+                    }catch{
+                        std.Malformed{..}=>"{\"ok\":false}",
+                        std.json.Bad{..}=>"{\"ok\":false}",
+                    }
+                }
+                std.sys.Stdio.write_out("$out\n")?
+                line.clear()
+                overflow=false
+            } else if line.len()<65536&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+}

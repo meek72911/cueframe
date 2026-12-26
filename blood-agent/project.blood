@@ -1,0 +1,104 @@
+namespace cueframe_agent
+
+// Portable declarative collection capsule. No paths, URLs, device handles,
+// program take, credentials or filesystem capability. Explicit host may save
+// returned text; importing applies one transaction into a fresh empty draft.
+pub fn project_export(store:cueframe_core.SceneStore)->str fails{std.json.Bad}{
+    project_export_inner(store,false)?
+}
+// Explicit local-studio mode may export the mutable preview project after a
+// take; the frozen Program is never serialized or imported as live state.
+pub fn project_export_preview(store:cueframe_core.SceneStore)->str fails{std.json.Bad}{
+    project_export_inner(store,true)?
+}
+fn project_export_inner(store:cueframe_core.SceneStore,local_studio:bool)->str fails{std.json.Bad}{
+    let sc=cueframe_core.scene_count(store)
+    let rc=cueframe_core.source_count(store)
+    let lc=cueframe_core.layer_count(store)
+    if sc>8||rc>8||lc>16||(!local_studio&&cueframe_core.program_scene(store)!=0){fail bad_input()}
+    let version:u64=1
+    for i in 0..rc{let .Some(s)=cueframe_core.source_at(store,i)else{fail bad_input()};if s.grade!=cueframe_core.neutral_grade(){version=2}}
+    if cueframe_core.locked_layer_count(store)>0{version=3}
+    let scenes="["
+    let sources="["
+    let layers="["
+    for i in 0..sc{
+        let .Some(id)=cueframe_core.scene_at(store,i)else{fail bad_input()}
+        if i>0{scenes.push(",")}
+        scenes.push("$id")
+    }
+    for i in 0..rc{
+        let .Some(s)=cueframe_core.source_at(store,i)else{fail bad_input()}
+        if i>0{sources.push(",")}
+        let id=s.id;let gain=s.audio.gain_centidb;let muted=bool_json(s.audio.muted);let kind=kind_name(s.kind)
+        if version==1{sources.push("{\"id\":$id,\"source_kind\":\"$kind\",\"gain_centidb\":$gain,\"muted\":$muted}")}else{
+            let sat=s.grade.saturation;let con=s.grade.contrast;let lift=s.grade.lift
+            sources.push("{\"id\":$id,\"source_kind\":\"$kind\",\"gain_centidb\":$gain,\"muted\":$muted,\"grade\":{\"saturation\":$sat,\"contrast\":$con,\"lift\":$lift}}")
+        }
+    }
+    for i in 0..lc{
+        let .Some(l)=cueframe_core.layer_at(store,i)else{fail bad_input()}
+        if i>0{layers.push(",")}
+        let id=l.id;let scene=l.scene;let src=l.source;let order=l.order;let visible=bool_json(l.visible)
+        let r=l.rect;let x=r.x;let y=r.y;let w=r.width;let h=r.height
+        let cl=r.crop_left;let ct=r.crop_top;let cr=r.crop_right;let cb=r.crop_bottom;let op=r.opacity_permille
+        layers.push("{\"id\":$id,\"scene\":$scene,\"source\":$src,\"order\":$order,\"visible\":$visible,\"rect\":{\"x\":$x,\"y\":$y,\"width\":$w,\"height\":$h,\"crop_left\":$cl,\"crop_top\":$ct,\"crop_right\":$cr,\"crop_bottom\":$cb,\"opacity_permille\":$op}}")
+    }
+    scenes.push("]");sources.push("]");layers.push("]")
+    let preview=cueframe_core.preview_scene(store)
+    if version==3{
+        let locks="["
+        for i in 0..cueframe_core.locked_layer_count(store){let .Some(id)=cueframe_core.locked_layer_at(store,i)else{fail bad_input()};if i>0{locks.push(",")};locks.push("$id")}
+        locks.push("]")
+        "{\"schema_version\":$version,\"scenes\":$scenes,\"sources\":$sources,\"layers\":$layers,\"preview\":$preview,\"locked_layers\":$locks}"
+    }else{"{\"schema_version\":$version,\"scenes\":$scenes,\"sources\":$sources,\"layers\":$layers,\"preview\":$preview}"}
+}
+pub fn project_import(mut store:cueframe_core.SceneStore,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["expected_revision","project"])?{fail bad_input()}
+    let rev=c.field("expected_revision")?.as_u64()?
+    if rev!=cueframe_core.revision(store){return edit_result(store,.StaleRevision)}
+    if cueframe_core.scene_count(store)!=0||cueframe_core.source_count(store)!=0||cueframe_core.layer_count(store)!=0||cueframe_core.program_scene(store)!=0 {return edit_result(store,.Invalid)}
+    let p=c.field("project")?
+    let version=p.field("schema_version")?.as_u64()?
+    if version==3{if !fields_match(p,["schema_version","scenes","sources","layers","preview","locked_layers"])?{fail bad_input()}}else if (version!=1&&version!=2)||!fields_match(p,["schema_version","scenes","sources","layers","preview"])?{fail bad_input()}
+    let edits:Vec<cueframe_core.Edit>=[]
+    let scenes=p.field("scenes")?
+    let n:u64=0
+    while scenes.next_elem()? is .Some(item){
+        if n>=8{fail bad_input()}
+        edits.push(.AddScene(item.as_u64()?));n+=1
+    }
+    let sources=p.field("sources")?
+    n=0
+    while sources.next_elem()? is .Some(s){
+        if n>=8{fail bad_input()}
+        if version==1&&!fields_match(s,["id","source_kind","gain_centidb","muted"])?{fail bad_input()}
+        if version>=2&&!fields_match(s,["id","source_kind","gain_centidb","muted","grade"])?{fail bad_input()}
+        let grade=if version==1{cueframe_core.neutral_grade()}else{grade_from(s.field("grade")?)?}
+        let source=cueframe_core.Source{id:s.field("id")?.as_u64()?,kind:kind_from(s.field("source_kind")?.as_str()?)?,grade:grade,audio:cueframe_core.Audio{gain_centidb:s.field("gain_centidb")?.as_i64()?,muted:s.field("muted")?.as_bool()?}}
+        if (source.kind==.Image||source.kind==.Text)&&(source.audio.gain_centidb!=0||source.audio.muted){fail bad_input()}
+        edits.push(.AddSource(source));n+=1
+    }
+    let layers=p.field("layers")?
+    n=0
+    while layers.next_elem()? is .Some(l){
+        if n>=16||!fields_match(l,["id","scene","source","order","visible","rect"])?{fail bad_input()}
+        let order=l.field("order")?.as_u64()?
+        if order>=512{fail bad_input()}
+        let item=cueframe_core.Layer{id:l.field("id")?.as_u64()?,scene:l.field("scene")?.as_u64()?,source:l.field("source")?.as_u64()?,order:order.to_u16(),visible:l.field("visible")?.as_bool()?,rect:rect_from(l.field("rect")?)?}
+        edits.push(.AddLayer(item));n+=1
+    }
+    if version==3{
+        let locks=p.field("locked_layers")?;let seen:Vec<u64>=[]
+        while locks.next_elem()? is .Some(item){
+            let id=item.as_u64()?;if id==0||seen.len()>=16||seen.contains(id){fail bad_input()};seen.push(id);edits.push(.LockLayer(id,true))
+        }
+    }
+    let preview=p.field("preview")?.as_u64()?
+    if preview!=0{edits.push(.Stage(preview))}
+    if edits.is_empty(){return edit_result(store,.Invalid)}
+    edit_result(store,cueframe_core.apply(mut store,rev,edits,false))
+}
+pub fn project_tools_json()->str{
+    "{\"name\":\"project_export\",\"description\":\"Return portable typed v1/v2/v3 collection capsule from this private draft. No filesystem or live state.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"project_import\",\"description\":\"Atomically import a v1/v2/v3 collection capsule into an empty private draft at expected revision. No overwrite or actual live editor.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"expected_revision\",\"project\"],\"properties\":{\"expected_revision\":{\"type\":\"integer\",\"minimum\":0},\"project\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"schema_version\",\"scenes\",\"sources\",\"layers\",\"preview\"],\"properties\":{\"schema_version\":{\"enum\":[1,2,3]},\"scenes\":{\"type\":\"array\",\"maxItems\":8,\"items\":{\"type\":\"integer\",\"minimum\":1}},\"sources\":{\"type\":\"array\",\"maxItems\":8,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"source_kind\",\"gain_centidb\",\"muted\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"source_kind\":{\"enum\":[\"display\",\"window\",\"game\",\"camera\",\"card\",\"media\",\"browser\",\"text\",\"image\",\"microphone\",\"system_audio\",\"app_audio\"]},\"gain_centidb\":{\"type\":\"integer\",\"minimum\":-6000,\"maximum\":1200},\"muted\":{\"type\":\"boolean\"},\"grade\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"saturation\",\"contrast\",\"lift\"],\"properties\":{\"saturation\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2000},\"contrast\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2000},\"lift\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2000}}}}}},\"layers\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"scene\",\"source\",\"order\",\"visible\",\"rect\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"scene\":{\"type\":\"integer\",\"minimum\":1},\"source\":{\"type\":\"integer\",\"minimum\":1},\"order\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":511},\"visible\":{\"type\":\"boolean\"},\"rect\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"x\",\"y\",\"width\",\"height\",\"crop_left\",\"crop_top\",\"crop_right\",\"crop_bottom\",\"opacity_permille\"],\"properties\":{\"x\":{\"type\":\"integer\",\"minimum\":-16384,\"maximum\":16384},\"y\":{\"type\":\"integer\",\"minimum\":-16384,\"maximum\":16384},\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16384},\"height\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16384},\"crop_left\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":16384},\"crop_top\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":16384},\"crop_right\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":16384},\"crop_bottom\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":16384},\"opacity_permille\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1000}}}}}},\"preview\":{\"type\":\"integer\",\"minimum\":0},\"locked_layers\":{\"type\":\"array\",\"maxItems\":16,\"uniqueItems\":true,\"items\":{\"type\":\"integer\",\"minimum\":1}}},\"allOf\":[{\"if\":{\"properties\":{\"schema_version\":{\"enum\":[2,3]}}},\"then\":{\"properties\":{\"sources\":{\"items\":{\"required\":[\"grade\"]}}}},\"else\":{\"properties\":{\"sources\":{\"items\":{\"not\":{\"required\":[\"grade\"]}}}}}},{\"if\":{\"properties\":{\"schema_version\":{\"const\":3}}},\"then\":{\"required\":[\"locked_layers\"]},\"else\":{\"not\":{\"required\":[\"locked_layers\"]}}}]}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}"
+}

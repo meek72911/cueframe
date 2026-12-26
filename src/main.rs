@@ -3,6 +3,10 @@ mod bridge;
 mod live;
 mod native;
 mod playback;
+mod preview_ui;
+mod fixture_lab;
+mod local_rtmp_lab;
+mod program_record;
 mod report;
 use bridge::Engine;
 use std::sync::Arc;
@@ -267,16 +271,70 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             fs::write(args.next().ok_or("Specify HTML file")?, page(false, false))?;
             Ok(())
         }
+        Some("blood-preview")=>{
+            let core=fs::canonicalize(args.next().ok_or("Specify trusted Blood core executable")?)?;
+            if !core.is_file(){return Err("Blood core executable must be local file".into())}
+            let mut headless=false;let mut ffmpeg=None;let mut rtmp_python=None;let mut rtmp_ffprobe=None;
+            while let Some(arg)=args.next(){
+                if arg=="--headless"&&!headless{headless=true}
+                else if arg=="--fixture-ffmpeg"&&ffmpeg.is_none(){ffmpeg=Some(PathBuf::from(args.next().ok_or("Specify trusted local FFmpeg executable")?));}
+                else if arg=="--local-rtmp-python"&&rtmp_python.is_none(){rtmp_python=Some(PathBuf::from(args.next().ok_or("Specify trusted local Python executable")?));}
+                else if arg=="--local-rtmp-ffprobe"&&rtmp_ffprobe.is_none(){rtmp_ffprobe=Some(PathBuf::from(args.next().ok_or("Specify trusted local FFprobe executable")?));}
+                else{return Err("Unknown or duplicate preview option".into())}
+            }
+            let rtmp=match(rtmp_python,rtmp_ffprobe){(None,None)=>None,(Some(p),Some(f)) if ffmpeg.is_some()=>Some((p,f)),_=>return Err("Local RTMP diagnostic requires explicit Python, FFprobe and fixture FFmpeg opt-in".into())};
+            preview_ui::serve(core,headless,ffmpeg,rtmp)
+        }
+        Some("blood-encode-h264-rehearsal")=>{
+            let core=PathBuf::from(args.next().ok_or("Specify trusted Blood core executable")?);
+            let ffmpeg=PathBuf::from(args.next().ok_or("Specify trusted FFmpeg executable")?);
+            let output=PathBuf::from(args.next().ok_or("Specify a new local MKV file")?);
+            let preset=args.next().ok_or("Specify 720 or 1080")?;
+            let frames=args.next().ok_or("Specify generated frame count")?.parse::<usize>()?;
+            let cancel=match args.next().as_deref(){None=>false,Some("--cancel-stdin")=>true,_=>return Err("Unknown codec rehearsal option".into())};
+            if args.next().is_some(){return Err("Unexpected codec rehearsal args".into())}
+            program_record::run_h264(&core,&ffmpeg,&output,&preset,frames,cancel)
+        }
+        Some("blood-record-av-fixture")=>{
+            let core=PathBuf::from(args.next().ok_or("Specify trusted Blood core executable")?);
+            let ffmpeg=PathBuf::from(args.next().ok_or("Specify trusted FFmpeg executable")?);
+            let output=PathBuf::from(args.next().ok_or("Specify a new local MKV file")?);
+            let frames=args.next().ok_or("Specify synthetic frame count")?.parse::<usize>()?;
+            let cancel=match args.next().as_deref(){None=>false,Some("--cancel-stdin")=>true,_=>return Err("Unknown A/V fixture option".into())};
+            if args.next().is_some(){return Err("Unexpected A/V fixture recorder args".into())}
+            program_record::run_av(&core,&ffmpeg,&output,frames,cancel)
+        }
+        Some("blood-record-hd-fixture")=>{
+            let core=PathBuf::from(args.next().ok_or("Specify trusted Blood core executable")?);
+            let ffmpeg=PathBuf::from(args.next().ok_or("Specify trusted FFmpeg executable")?);
+            let output=PathBuf::from(args.next().ok_or("Specify a new local MKV file")?);
+            let preset=args.next().ok_or("Specify 720 or 1080 synthetic preset")?;
+            let frames=args.next().ok_or("Specify synthetic frame count")?.parse::<usize>()?;
+            let mut cancel=false;let mut profile=program_record::SoftwareProfile::Throughput;let mut profile_set=false;
+            for arg in args {if arg=="--cancel-stdin"&&!cancel{cancel=true}else if let Some(value)=arg.strip_prefix("--software="){if profile_set{return Err("Duplicate software profile".into())}profile=program_record::SoftwareProfile::parse(value)?;profile_set=true;}else{return Err("Unknown or duplicate HD fixture recorder option".into())}}
+            program_record::run_hd(&core,&ffmpeg,&output,&preset,frames,cancel,profile)
+        }
+        Some("blood-record-fixture")=>{
+            let core=PathBuf::from(args.next().ok_or("Specify trusted Blood core executable")?);
+            let ffmpeg=PathBuf::from(args.next().ok_or("Specify trusted FFmpeg executable")?);
+            let output=PathBuf::from(args.next().ok_or("Specify a new local MKV file")?);
+            let frames=args.next().ok_or("Specify synthetic frame count")?.parse::<usize>()?;
+            let cancel=match args.next().as_deref(){None=>false,Some("--cancel-stdin")=>true,_=>return Err("Unknown fixture recorder option".into())};
+            if args.next().is_some(){return Err("Unexpected fixture recorder arguments".into())}
+            program_record::run(&core,&ffmpeg,&output,frames,cancel)
+        }
         Some("mcp") => report::mcp(args.next().ok_or("Specify a check report")?),
         Some("check") => report::print(args.next().ok_or("Specify a check report")?),
-        Some("isocast") => {
+        cmd @ (Some("isocast") | Some("isocast-blood")) => {
             let exe = fs::canonicalize(args.next().ok_or("Specify the Isocast executable")?)?;
             let folder = std::path::absolute(args.next().ok_or("Specify the output folder")?)?;
-            serve(
-                None,
-                args.next().as_deref() == Some("--headless"),
-                Some(Engine::new(exe, folder)),
-            )
+            let mut engine = Engine::new(exe, folder);
+            if cmd == Some("isocast-blood") {
+                let policy = fs::canonicalize(args.next().ok_or("Specify the trusted Blood core executable")?)?;
+                if !policy.is_file() { return Err("Blood core executable must be a local file".into()); }
+                engine.policy = Some(policy);
+            }
+            serve(None, args.next().as_deref() == Some("--headless"), Some(engine))
         }
         cmd @ (None | Some("serve") | Some("relay")) => {
             let ff = if cmd == Some("relay") {

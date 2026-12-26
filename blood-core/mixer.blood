@@ -1,0 +1,54 @@
+namespace cueframe_core
+
+// Deterministic allocation-free interleaved PCM16 stereo mixer kernel.
+// Q15 gain 32768 = unity, 65536 = +6.02 dB. No device/audio IO here.
+@derive(Copy, Eq)
+pub struct Channel {
+    pub gain_q15: u32,
+    pub muted: bool,
+}
+
+@derive(Copy, Eq)
+pub struct MixStats {
+    pub frames: u64,
+    pub peak_a: u32,
+    pub peak_b: u32,
+    pub peak_out: u32,
+    pub clipped_samples: u64,
+}
+
+@derive(Copy, Eq)
+pub enum MixResult {
+    Mixed(MixStats),
+    Invalid,
+}
+
+fn scaled(sample: i16, channel: Channel) -> i64 {
+    if channel.muted { return 0 }
+    sample.to_i64() * channel.gain_q15.to_i64() / 32768
+}
+
+fn magnitude(sample: i64) -> u32 {
+    if sample < 0 { (-sample).to_u32() } else { sample.to_u32() }
+}
+
+// All checks before output writes. Bounded one block (up to 4096 stereo frames).
+// In-place aliasing is forbidden by Blood's mut borrow interface. Peak values
+// are sample magnitudes, not LUFS/RMS or analog signal quality.
+pub fn mix_stereo_pcm16(a: [i16], b: [i16], mut out: [i16], ca: Channel, cb: Channel) -> MixResult {
+    if a.len() != b.len() || a.len() != out.len() || a.len() == 0 || a.len() > 8192 || a.len() % 2 != 0 { return .Invalid }
+    if ca.gain_q15 > 65536 || cb.gain_q15 > 65536 { return .Invalid }
+    let stats = MixStats { frames: a.len() / 2, peak_a: 0, peak_b: 0, peak_out: 0, clipped_samples: 0 }
+    for i in 0..out.len() {
+        let x = scaled(a[i],ca)
+        let y = scaled(b[i],cb)
+        let total = x + y
+        let v = std.num.clamp(total,-32768,32767)
+        if x != 0 { stats.peak_a = std.num.max(stats.peak_a,magnitude(x)) }
+        if y != 0 { stats.peak_b = std.num.max(stats.peak_b,magnitude(y)) }
+        if v != total { stats.clipped_samples += 1 }
+        stats.peak_out = std.num.max(stats.peak_out,magnitude(v))
+        out[i] = v.to_i16()
+    }
+    .Mixed(stats)
+}

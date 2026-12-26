@@ -1,0 +1,125 @@
+namespace cueframe_core
+
+// Capability-free stereo PCM capture packet contract. Host owns actual source,
+// byte memory and user consent. Audio must not use video's latest-frame drop
+// policy because arbitrary packet loss changes time and leaks stale samples.
+@derive(Copy,Eq)
+pub enum AudioDeviceKind { OwnedProcess, Microphone, System }
+@derive(Copy,Eq)
+pub struct AudioDeviceSpec {pub id:u64,pub kind:AudioDeviceKind,pub rate:u32}
+@derive(Copy,Eq)
+pub struct AudioCapturePacket{
+    pub epoch:u64,
+    pub source_id:u64,
+    pub lease:u64,
+    pub sample_position:u64,
+    pub qpc_100ns:u64,
+    pub frames:u32,
+    pub byte_len:u32,
+    pub silent:bool,
+    pub discontinuity:bool,
+    pub timestamp_error:bool,
+}
+@derive(Copy,Eq)
+pub enum AudioAdmissionCode{Queued,RefusedCallerOwned,DuplicateOwned,DiscontinuityCallerOwned,BackpressureCallerOwned}
+pub struct AudioAdmission{pub code:AudioAdmissionCode,pub retired:Vec<u64>,pub draining:bool}
+pub struct AudioDrain{pub retired:Vec<u64>,pub draining:bool}
+@derive(Copy,Eq)
+pub struct AudioRelease{pub lease:u64,pub may_publish:bool}
+pub struct AudioCaptureQueue{
+    priv phase:CapturePhase,
+    priv epoch:u64,
+    priv spec:Option<AudioDeviceSpec>,
+    priv pending:Vec<AudioCapturePacket>,
+    priv claimed:Option<AudioCapturePacket>,
+    priv high_lease:u64,
+    priv start_position:Option<u64>,
+    priv next_position:u64,
+    priv start_qpc:u64,
+    priv last_qpc:u64,
+    priv accepted:u64,
+    priv retired:u64,
+    priv completed:u64,
+    priv gaps:u64,
+}
+pub fn new_audio_capture_queue()->AudioCaptureQueue{
+    AudioCaptureQueue{phase:.Idle,epoch:0,spec:.None,pending:[],claimed:.None,high_lease:0,start_position:.None,next_position:0,start_qpc:0,last_qpc:0,accepted:0,retired:0,completed:0,gaps:0}
+}
+@derive(Copy,Eq)
+pub struct AudioCaptureStatus{
+    pub phase:CapturePhase,pub epoch:u64,pub pending:u64,pub claimed:bool,pub accepted:u64,pub retired:u64,pub completed:u64,pub gaps:u64,pub next_position:u64,
+}
+pub fn audio_capture_status(q:AudioCaptureQueue)->AudioCaptureStatus{
+    AudioCaptureStatus{phase:q.phase,epoch:q.epoch,pending:q.pending.len(),claimed:q.claimed.is_some(),accepted:q.accepted,retired:q.retired,completed:q.completed,gaps:q.gaps,next_position:q.next_position}
+}
+pub fn audio_capture_open(mut q:AudioCaptureQueue,spec:AudioDeviceSpec,host_consented:bool)->CaptureOpen{
+    if !host_consented{return .ConsentRequired}
+    if q.phase!=.Idle||!q.pending.is_empty()||q.claimed.is_some(){return .Busy}
+    if spec.id==0||(spec.rate!=44100&&spec.rate!=48000){return .Invalid}
+    if q.epoch==std.u64.MAX{return .Exhausted}
+    q.epoch+=1;q.spec=.Some(spec);q.phase=.Active;q.start_position=.None;q.next_position=0;q.start_qpc=0;q.last_qpc=0
+    q.accepted=0;q.retired=0;q.completed=0;q.gaps=0
+    .Opened(q.epoch)
+}
+pub fn audio_capture_stop(mut q:AudioCaptureQueue)->AudioDrain{
+    let ids:Vec<u64>=[]
+    for p in q.pending{ids.push(p.lease);q.retired=q.retired.saturating_add(1)}
+    q.pending=[]
+    if q.claimed.is_some(){q.phase=.Draining;return AudioDrain{retired:move ids,draining:true}}
+    q.phase=.Idle;q.spec=.None
+    AudioDrain{retired:move ids,draining:false}
+}
+fn audio_owned(q:AudioCaptureQueue,id:u64)->bool{
+    if q.claimed is .Some(p){if p.lease==id{return true}}
+    for p in q.pending{if p.lease==id{return true}}
+    false
+}
+fn audio_fail(mut q:AudioCaptureQueue,code:AudioAdmissionCode)->AudioAdmission{
+    q.gaps=q.gaps.saturating_add(1)
+    let stopped=audio_capture_stop(mut q)
+    AudioAdmission{code:code,retired:move stopped.retired,draining:stopped.draining}
+}
+pub fn audio_capture_submit(mut q:AudioCaptureQueue,p:AudioCapturePacket)->AudioAdmission{
+    if audio_owned(q,p.lease){return AudioAdmission{code:.DuplicateOwned,retired:[],draining:q.phase==.Draining}}
+    let .Some(spec)=q.spec else{return AudioAdmission{code:.RefusedCallerOwned,retired:[],draining:false}}
+    if q.phase!=.Active||p.epoch!=q.epoch||p.source_id!=spec.id||p.lease<=q.high_lease||p.frames==0||p.frames>4096||p.sample_position>std.u64.MAX-p.frames.to_u64()||
+       (if p.silent{p.byte_len!=0}else{p.byte_len!=p.frames*4}){
+        return AudioAdmission{code:.RefusedCallerOwned,retired:[],draining:q.phase==.Draining}
+    }
+    // A documented startup discontinuity may establish a new epoch only.
+    // Any later gap, backwards timestamp, or uncertain timestamp drains.
+    if p.timestamp_error{return audio_fail(mut q,.DiscontinuityCallerOwned)}
+    if q.start_position is .Some(first){
+        if p.discontinuity||p.sample_position!=q.next_position||p.qpc_100ns<=q.last_qpc{return audio_fail(mut q,.DiscontinuityCallerOwned)}
+        let delta=p.sample_position-first
+        // A bounded ten-minute clock epoch; do not overflow rational time.
+        if delta>spec.rate.to_u64()*600{return audio_fail(mut q,.DiscontinuityCallerOwned)}
+        let nominal=delta*10000000/spec.rate.to_u64()
+        let actual=p.qpc_100ns-q.start_qpc
+        let drift=if actual>=nominal{actual-nominal}else{nominal-actual}
+        // 50ms is a deliberate offline refusal gate, not a hardware jitter
+        // guarantee. Real adapter must re-establish explicit clock alignment.
+        if drift>500000{return audio_fail(mut q,.DiscontinuityCallerOwned)}
+    }
+    // Up to four pending plus one in-flight. Unlike video, pressure drains
+    // rather than silently dropping an audio packet and compressing time.
+    if q.pending.len()>=4{return audio_fail(mut q,.BackpressureCallerOwned)}
+    if q.start_position is .None{q.start_position=.Some(p.sample_position);q.start_qpc=p.qpc_100ns}
+    q.next_position=p.sample_position+p.frames.to_u64();q.last_qpc=p.qpc_100ns;q.high_lease=p.lease
+    q.pending.push(p);q.accepted=q.accepted.saturating_add(1)
+    AudioAdmission{code:.Queued,retired:[],draining:false}
+}
+pub fn audio_capture_claim(mut q:AudioCaptureQueue)->Option<AudioCapturePacket>{
+    if q.phase!=.Active||q.claimed.is_some()||q.pending.is_empty(){return .None}
+    let p=q.pending[0];let rest:Vec<AudioCapturePacket>=[]
+    for i in 1..q.pending.len(){rest.push(q.pending[i])}
+    q.pending=move rest;q.claimed=.Some(p);.Some(p)
+}
+pub fn audio_capture_complete(mut q:AudioCaptureQueue,epoch:u64,lease:u64)->Option<AudioRelease>{
+    let .Some(p)=q.claimed else{return .None}
+    if p.epoch!=epoch||p.lease!=lease{return .None}
+    let publish=q.phase==.Active&&q.epoch==epoch
+    q.claimed=.None;q.completed=q.completed.saturating_add(1)
+    if q.phase==.Draining{q.phase=.Idle;q.spec=.None}
+    .Some(AudioRelease{lease:lease,may_publish:publish})
+}

@@ -1,0 +1,64 @@
+namespace cueframe_agent
+
+fn controller_stop_json(stop:cueframe_core.CaptureStop)->str{
+    let retired=if stop.retired is .Some(id){"$id"}else{"null"}
+    let draining=bool_json(stop.draining)
+    "{\"retired\":$retired,\"draining\":$draining}"
+}
+fn controller_packet(mut selector:cueframe_core.SourceSelector,mut queue:cueframe_core.CaptureQueue,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["channel","event"])?{fail bad_input()}
+    let channel=c.field("channel")?.as_str()?
+    let body=c.field("event")?
+    let auto_stop="null"
+    let result=if channel=="selector"{
+        let result=selector_event(mut selector,body)?
+        if cueframe_core.reconcile_capture_selection(selector,mut queue) is .Some(stop){auto_stop=controller_stop_json(stop)}
+        result
+    }else if channel=="capture"{
+        // Direct open would permit arbitrary specs instead of a confirmed
+        // catalog selection. Only the dedicated open_selected op is accepted.
+        let op=body.field("op")?.as_str()?
+        if op=="open"{fail bad_input()}
+        if op=="open_selected"{
+            if !fields_match(body,["op","expected_revision","source_id","consented"])?{fail bad_input()}
+            match cueframe_core.source_open_selected(selector,mut queue,body.field("expected_revision")?.as_u64()?,body.field("source_id")?.as_u64()?,body.field("consented")?.as_bool()?){
+                .Opened(e)=>"{\"code\":\"opened\",\"epoch\":$e}",
+                .StaleSelection=>"{\"code\":\"stale_selection\"}",.MissingSelection=>"{\"code\":\"missing_selection\"}",.ConsentRequired=>"{\"code\":\"consent_required\"}",.Busy=>"{\"code\":\"busy\"}",.Invalid=>"{\"code\":\"invalid\"}",.Exhausted=>"{\"code\":\"exhausted\"}"
+            }
+        }else{capture_event(mut queue,body)?}
+    }else if channel=="status"{
+        if !fields_match(body,["op"])?||body.field("op")?.as_str()? !="status"{fail bad_input()}
+        "{\"code\":\"status\"}"
+    }else{fail bad_input()}
+    let phase=match cueframe_core.capture_phase(queue){.Idle=>"idle",.Active=>"active",.Draining=>"draining"}
+    let epoch=cueframe_core.capture_epoch(queue)
+    let selected=if cueframe_core.selector_selected(selector) is .Some(spec){let id=spec.source_id;"$id"}else{"null"}
+    let revision=cueframe_core.selector_revision(selector)
+    let stats=cueframe_core.capture_stats(queue)
+    let a=stats.accepted;let d=stats.dropped_pending;let r=stats.refused;let n=stats.completed
+    "{\"ok\":true,\"simulation\":true,\"external_effects\":false,\"result\":$result,\"auto_stop\":$auto_stop,\"phase\":\"$phase\",\"epoch\":$epoch,\"selected\":$selected,\"revision\":$revision,\"accepted\":$a,\"dropped_pending\":$d,\"refused\":$r,\"completed\":$n}"
+}
+pub fn source_controller_stream()->u8 needs {std.sys.Stdio} fails{std.sys.IoError}{
+    let selector=cueframe_core.new_source_selector();let queue=cueframe_core.new_capture_queue()
+    let chunk=std.bytes.Bytes.with_capacity(4096);let line=std.bytes.Bytes.with_capacity(4096);let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let text=line.to_str()?
+                        let _=std.json.decode_value_bytes(text,32)?
+                        controller_packet(mut selector,mut queue,std.json.Cursor.new(text))?
+                    }catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}
+                }
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear();overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+    // Host must finish draining before EOF. Incomplete owner transport is
+    // non-green and host still owns reclamation of every OS lease/handle.
+    if cueframe_core.capture_phase(queue)==.Idle&&!overflow&&line.is_empty(){0}else{2}
+}

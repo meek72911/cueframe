@@ -148,6 +148,7 @@ fn local_cli_contract() {
     let ok = call("check", json!({"composite":true,"mic":true})).unwrap();
     assert_eq!(ok["ok"], true);
     assert_eq!(ok["duration_seconds"], 30.);
+    assert_eq!(ok["files"][0]["mp4_headers_ok"],true);
     let report = Path::new(ok["report_path"].as_str().unwrap());
     let saved = fs::read(report).unwrap();
     let err = call(
@@ -186,6 +187,18 @@ fn local_cli_contract() {
     assert_eq!(short["ok"], false);
     let camera=call("check",json!({"composite":true,"primary_camera":"usb","duration_seconds":10,"mic":true,"audio_input":"card-audio"})).unwrap();
     assert_eq!(camera["ok"], false);
+    // Upstream reports successful nonzero frames even if the MP4 is unfinished.
+    // The fixture has structural headers only; production Windows CI decodes real media.
+    let trace = call("check",json!({"composite":true,"duration_seconds":11})).unwrap();
+    assert_eq!(trace["files"][0]["exists"],true);
+    assert_eq!(trace["files"][0]["mp4_headers_ok"],false);
+    assert_eq!(trace["ok"],false);
+    assert!(Path::new(trace["files"][0]["path"].as_str().unwrap()).is_file());
+    let duplicated = call("check",json!({"composite":true,"duration_seconds":12})).unwrap();
+    assert_eq!(duplicated["ok"],false);
+    let truncated = call("check",json!({"composite":true,"duration_seconds":13})).unwrap();
+    assert_eq!(truncated["ok"],false);
+    assert_eq!(truncated["files"][0]["mp4_headers_ok"],false);
     assert_eq!(folder.read_dir().unwrap().count(), 3);
     fs::remove_dir_all(folder).unwrap();
 }

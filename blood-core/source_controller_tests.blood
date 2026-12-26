@@ -1,0 +1,40 @@
+namespace cueframe_core
+fn controller_fixture(id:u64)->CaptureSpec{CaptureSpec{source_id:id,kind:.Window,width:4,height:4,format:.Bgra8,storage:.Cpu}}
+fn controller_frame(lease:u64)->CaptureFrame{CaptureFrame{epoch:1,source_id:1,lease:lease,pts_ns:lease,width:4,height:4,stride:16,byte_len:64,format:.Bgra8,storage:.Cpu}}
+test "selection identity and explicit open consent cannot bypass selection"{
+    let s=new_source_selector();let q=new_capture_queue()
+    assert source_open_selected(s,mut q,0,1,true)==.MissingSelection
+    assert selector_refresh(mut s,0,[controller_fixture(1),controller_fixture(2)])==.Applied
+    let .Proposed(p)=selector_propose(mut s,1,1)else{assert false}
+    assert selector_confirm(mut s,1,p.ticket,true)==.Selected(controller_fixture(1))
+    assert source_open_selected(s,mut q,0,1,true)==.StaleSelection
+    assert source_open_selected(s,mut q,1,2,true)==.StaleSelection
+    assert source_open_selected(s,mut q,1,1,false)==.ConsentRequired
+    assert source_open_selected(s,mut q,1,1,true)==.Opened(1)
+    assert source_open_selected(s,mut q,1,1,true)==.Busy
+}
+test "selection change drains claimed lease and retires queued frame; no automatic reopen"{
+    let s=new_source_selector();let q=new_capture_queue()
+    assert selector_refresh(mut s,0,[controller_fixture(1),controller_fixture(2)])==.Applied
+    let .Proposed(p)=selector_propose(mut s,1,1)else{assert false}
+    assert selector_confirm(mut s,1,p.ticket,true)==.Selected(controller_fixture(1))
+    assert source_open_selected(s,mut q,1,1,true)==.Opened(1)
+    assert capture_submit(mut q,controller_frame(1))==.Queued
+    assert capture_claim(mut q)==.Frame(controller_frame(1))
+    assert capture_submit(mut q,controller_frame(2))==.Queued
+    assert selector_refresh(mut s,1,[controller_fixture(1),controller_fixture(2)])==.Applied
+    assert reconcile_capture_selection(s,mut q) is .None
+    let .Proposed(p2)=selector_propose(mut s,2,2)else{assert false}
+    assert selector_confirm(mut s,2,p2.ticket,true)==.Selected(controller_fixture(2))
+    let .Some(stop)=reconcile_capture_selection(s,mut q)else{assert false}
+    assert stop.retired==.Some(2)&&stop.draining
+    assert source_open_selected(s,mut q,2,2,true)==.Busy
+    assert capture_complete(mut q,1,1)==.Released(CaptureRelease{lease:1,may_publish:false})
+    assert capture_phase(q)==.Idle
+    assert source_open_selected(s,mut q,2,2,false)==.ConsentRequired
+    assert source_open_selected(s,mut q,2,2,true)==.Opened(2)
+    selector_revoke(mut s)
+    let .Some(final_stop)=reconcile_capture_selection(s,mut q)else{assert false}
+    assert !final_stop.draining&&final_stop.retired is .None
+    assert capture_phase(q)==.Idle
+}

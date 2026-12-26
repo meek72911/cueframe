@@ -1,0 +1,30 @@
+namespace cueframe_core
+test "crossfade endpoint exact hidden color and transparent interpolation"{
+    let a:Vec<u8>=[255,0,0,0,100,200,0,255]
+    let b:Vec<u8>=[0,0,255,255,200,0,100,255]
+    let out=Vec.filled<u8>(8,99)
+    assert crossfade_rgba8(a,b,mut out,0)
+    for i in 0..8{assert out[i]==a[i]}
+    assert crossfade_rgba8(a,b,mut out,1000)
+    for i in 0..8{assert out[i]==b[i]}
+    assert crossfade_rgba8(a,b,mut out,500)
+    assert out[0]==0&&out[1]==0&&out[2]==255&&out[3]==128
+    assert out[4]==150&&out[5]==100&&out[6]==50&&out[7]==255
+}
+test "1,001 progress values exact reverse symmetry and no output writes for invalid input"{
+    let a:Vec<u8>=[32,67,91,123,0,0,255,0,255,0,0,255]
+    let b:Vec<u8>=[170,150,37,211,255,0,0,0,0,255,0,127]
+    let x=Vec.filled<u8>(12,99);let y=Vec.filled<u8>(12,99)
+    for p in 0..1001{
+        assert crossfade_rgba8(a,b,mut x,p.to_u32())
+        assert crossfade_rgba8(b,a,mut y,(1000-p).to_u32())
+        for i in 0..12{assert x[i]==y[i]}
+    }
+    let invalid:Vec<u8>=[42,42,42,42]
+    assert !crossfade_rgba8(a,b,mut invalid,500)
+    for c in invalid{assert c==42}
+}
+test "bounded transition reference kernel has no heap allocation"{
+    let a=Vec.filled<u8>(128*72*4,255);let b=Vec.filled<u8>(128*72*4,127);let out=Vec.filled<u8>(128*72*4,0)
+    let before=std.perf.heap_allocs();assert crossfade_rgba8(a,b,mut out,500);assert std.perf.heap_allocs()==before
+}

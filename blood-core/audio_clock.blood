@@ -1,0 +1,71 @@
+namespace cueframe_core
+
+// Synthetic offline stereo resampling with an integer rational sample clock.
+// Upsampling 44.1 to 48 kHz or identity 48 kHz only. Linear interpolation,
+// not a band-limited professional resampler; downsampling explicitly refused.
+// A 10-minute source session cap avoids arbitrary counters and host allocations.
+@derive(Copy, Eq)
+pub struct AudioClock {
+    pub rate:u64,
+    pub input_frames:u64,
+    pub output_frames:u64,
+    pub last_l:i16,
+    pub last_r:i16,
+    pub ended:bool,
+}
+pub fn new_audio_clock(rate:u64)->Option<AudioClock>{
+    if rate!=44100&&rate!=48000{return .None}
+    .Some(AudioClock{rate:rate,input_frames:0,output_frames:0,last_l:0,last_r:0,ended:false})
+}
+pub fn audio_pts_ns(frame:u64)->Option<u64>{
+    if frame>28800000{return .None}
+    .Some(frame*1000000000/48000)
+}
+fn clock_valid(c:AudioClock)->bool{
+    if c.rate!=44100&&c.rate!=48000{return false}
+    if c.input_frames>c.rate*600||c.output_frames>28800000||c.ended{return false}
+    let expected=if c.input_frames==0{0}else{(c.input_frames-1)*48000/c.rate+1}
+    c.output_frames==expected
+}
+pub fn resample_required(c:AudioClock,input_frames:u64)->Option<u64>{
+    if !clock_valid(c)||input_frames==0||input_frames>4096||c.input_frames+input_frames>c.rate*600{return .None}
+    let end=c.input_frames+input_frames
+    let count=(end-1)*48000/c.rate+1
+    .Some(count-c.output_frames)
+}
+// All shape/capacity checks precede mutation. Output length must be exact for
+// the required block so an unchanged caller cannot accidentally use old data.
+pub fn resample_stereo(mut c:AudioClock,input:[i16],mut output:[i16])->bool{
+    if input.len()%2!=0{return false}
+    let .Some(required)=resample_required(c,input.len()/2)else{return false}
+    if output.len()!=required*2{return false}
+    let written:u64=0
+    for frame in 0..input.len()/2{
+        let l=input[frame*2];let r=input[frame*2+1]
+        let index=c.input_frames
+        while c.output_frames*c.rate<=index*48000{
+            let fraction=if index==0{48000}else{c.output_frames*c.rate-(index-1)*48000}
+            let a=(c.last_l.to_i64()*(48000-fraction).to_i64()+l.to_i64()*fraction.to_i64())/48000
+            let b=(c.last_r.to_i64()*(48000-fraction).to_i64()+r.to_i64()*fraction.to_i64())/48000
+            output[written*2]=a.to_i16();output[written*2+1]=b.to_i16()
+            c.output_frames+=1
+            written+=1
+        }
+        c.last_l=l;c.last_r=r;c.input_frames+=1
+    }
+    true
+}
+// Explicit EOF only: hold final sample until ceil(exact duration) output frame
+// count; at most two output frames at supported rates. Never bridge a gap by
+// guessing; caller must reset on source change/discontinuity.
+pub fn resample_tail_required(c:AudioClock)->Option<u64>{
+    if !clock_valid(c)||c.input_frames==0{return .None}
+    .Some((c.input_frames*48000+c.rate-1)/c.rate-c.output_frames)
+}
+pub fn finish_resampling(mut c:AudioClock,mut output:[i16])->bool{
+    let .Some(required)=resample_tail_required(c)else{return false}
+    if output.len()!=required*2{return false}
+    for i in 0..required{output[i*2]=c.last_l;output[i*2+1]=c.last_r}
+    c.output_frames+=required;c.ended=true
+    true
+}

@@ -1,0 +1,84 @@
+namespace cueframe_core
+// Deterministic stereo-linked PCM16 peak gate + compressor. Full-scale
+// fixed-point slew limits, no lookahead/limiter, no acoustic noise suppression.
+// Attack/release are frames at 48 kHz, not exponential time constants.
+@derive(Copy, Eq)
+pub struct DynamicsConfig{
+    pub gate_enabled:bool,
+    pub gate_open:u32,
+    pub gate_close:u32,
+    pub gate_hold:u64,
+    pub gate_attack:u32,
+    pub gate_release:u32,
+    pub compressor_enabled:bool,
+    pub threshold:u32,
+    pub ratio_q8:u32,
+    pub attack:u32,
+    pub release:u32,
+}
+@derive(Eq)
+pub struct DynamicsState{
+    pub cfg:DynamicsConfig,
+    pub open:bool,
+    pub below:u64,
+    pub gate_gain:u32,
+    pub compressor_gain:u32,
+    pub frames:u64,
+}
+@derive(Copy, Eq)
+pub struct DynamicsStats{
+    pub frames:u64,
+    pub peak_in:u32,
+    pub peak_out:u32,
+    pub min_gate_q15:u32,
+    pub min_compressor_q15:u32,
+    pub closed_frames:u64,
+}
+pub fn valid_dynamics(c:DynamicsConfig)->bool{
+    c.gate_open>0&&c.gate_open<=32768&&c.gate_close>0&&c.gate_close<=c.gate_open&&c.gate_hold<=48000&&
+    c.gate_attack>=1&&c.gate_attack<=48000&&c.gate_release>=1&&c.gate_release<=48000&&c.threshold>=1&&c.threshold<=32768&&
+    c.ratio_q8>=256&&c.ratio_q8<=4096&&c.attack>=1&&c.attack<=48000&&c.release>=1&&c.release<=48000
+}
+pub fn new_dynamics(c:DynamicsConfig)->Option<DynamicsState>{
+    if !valid_dynamics(c){return .None}
+    .Some(DynamicsState{cfg:c,open:!c.gate_enabled,below:0,gate_gain:if c.gate_enabled{0}else{32768},compressor_gain:32768,frames:0})
+}
+fn peak_abs(n:i16)->u32{if n<0{(-n.to_i64()).to_u32()}else{n.to_u32()}}
+fn slew(current:u32,target:u32,frames:u32)->u32{
+    let step=(32768+frames-1)/frames
+    if current<target{std.num.min(target,current+step)}else if current>target{current-std.num.min(current-target,step)}else{current}
+}
+pub fn apply_dynamics(mut d:DynamicsState,input:[i16],mut output:[i16])->Option<DynamicsStats>{
+    let c=d.cfg
+    if !valid_dynamics(c)||d.gate_gain>32768||d.compressor_gain>32768||d.below>c.gate_hold||input.len()==0||input.len()>8192||input.len()%2!=0||input.len()!=output.len(){return .None}
+    let frames=input.len()/2
+    if d.frames>std.u64.MAX-frames{return .None}
+    let stats=DynamicsStats{frames:frames,peak_in:0,peak_out:0,min_gate_q15:32768,min_compressor_q15:32768,closed_frames:0}
+    for i in 0..frames{
+        let peak=std.num.max(peak_abs(input[i*2]),peak_abs(input[i*2+1]));stats.peak_in=std.num.max(stats.peak_in,peak)
+        if !c.gate_enabled{d.open=true;d.below=0;d.gate_gain=32768}else{
+            if d.open{
+                if peak<c.gate_close{
+                    if d.below<c.gate_hold{d.below+=1}
+                    if d.below>=c.gate_hold{d.open=false}
+                }else{d.below=0}
+            }else if peak>=c.gate_open{d.open=true;d.below=0}
+            d.gate_gain=slew(d.gate_gain,if d.open{32768}else{0},if d.open{c.gate_attack}else{c.gate_release})
+        }
+        if !d.open{stats.closed_frames+=1}
+        if !c.compressor_enabled{d.compressor_gain=32768}else{
+            let target=if peak<=c.threshold{32768}else{
+                let wanted=c.threshold.to_u64()+(peak-c.threshold).to_u64()*256/c.ratio_q8.to_u64()
+                std.num.min<u64>(32768,wanted*32768/peak.to_u64()).to_u32()
+            }
+            d.compressor_gain=slew(d.compressor_gain,target,if target<d.compressor_gain{c.attack}else{c.release})
+        }
+        stats.min_gate_q15=std.num.min(stats.min_gate_q15,d.gate_gain);stats.min_compressor_q15=std.num.min(stats.min_compressor_q15,d.compressor_gain)
+        for side in 0..2{
+            let out=(input[i*2+side].to_i64()*d.gate_gain.to_i64()*d.compressor_gain.to_i64()/1073741824).to_i16()
+            output[i*2+side]=out;stats.peak_out=std.num.max(stats.peak_out,peak_abs(out))
+        }
+    }
+    d.frames+=frames
+    .Some(stats)
+}

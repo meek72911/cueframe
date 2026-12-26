@@ -1,0 +1,9 @@
+# Cueframe Sans outline source (OFL-1.1)
+
+Original unchanged inputs are Noto Sans Regular and Bold, version 2.004; the exact installed local copies contain the copyright and SIL OFL1.1 notices in their OpenType name metadata. Upstream reference: https://github.com/notofonts/NotoSans (archived source; exact input byte digests below identify these installed binaries, not an asserted upstream commit). Current active upstream: https://github.com/notofonts/latin-greek-cyrillic. OFL official text: https://openfontlicense.org/open-font-license-official-text/. Original copyright **Copyright 2015 Google LLC. All Rights Reserved.** See OFL.txt, extracted from the installed Noto package copyright's OFL1.1 text. No private fonts or proprietary source used.
+
+- NotoSans-Regular.ttf SHA256 `89c3c497f618fdaa0b2d1e98fef93582f28c71debd2c4a8cdf41f190ced2909d`
+- NotoSans-Bold.ttf SHA256 `e83493c945848ecd4a9ad0f6d19164541a0d3e23a9c952304a00a46e00272ac5`
+- `blood-core/cueframe_sans_data.blood` geometry data SHA256 `6e32ba262ee34e0a74bc85709e960e10aab98e0557b10811d2ca9f82382db851`.
+
+The generated subset is a modified format, named **Cueframe Sans** (not an original Noto font), printable ASCII 32–126, 400/700 weights. This derived Font Software data remains under OFL-1.1, including original copyright; the application raster/compositor code is separate. `python tools/make_cueframe_sans.py` using fontTools 4.61.1 checks original hashes, extracts outline and advance metrics, recursively flattens curves at 1.5 font-unit tolerance, rounds to integer units, writes reproducible outline data. 95 glyphs each, 5,089 regular and 4,846 bold edges. Original TTFs are included for reproducibility and licensing only; the native application requires neither system fonts, browser rasterization, fontTools nor the TTF files at runtime. No shaping, ligatures, kerning, hinting or non-ASCII claims. Original/derivative font data is not licensed as application source.

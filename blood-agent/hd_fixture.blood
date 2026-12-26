@@ -1,0 +1,47 @@
+namespace cueframe_agent
+
+// Original, generated diagnostic chart; no capture/device/media path. Binary
+// protocol is fixed stride, 4 bytes per pixel RGBA8, exact preset/count. The
+// native Program snapshot owns typed layer/source metadata, and caller receives
+// each frame as contiguous bytes without JSON pixel inflation.
+fn hd_rect(x:u64,y:u64,w:u64,h:u64)->cueframe_core.Rect{
+    cueframe_core.Rect{x:x.to_i32(),y:y.to_i32(),width:w.to_u32(),height:h.to_u32(),crop_left:0,crop_top:0,crop_right:0,crop_bottom:0,opacity_permille:1000}
+}
+fn hd_source(id:u64,kind:cueframe_core.SourceKind)->cueframe_core.Source{
+    cueframe_core.Source{id:id,kind:kind,grade:cueframe_core.neutral_grade(),audio:cueframe_core.Audio{gain_centidb:0,muted:false}}
+}
+fn hd_layer(id:u64,source:u64,order:u16,rect:cueframe_core.Rect)->cueframe_core.Layer{
+    cueframe_core.Layer{id:id,scene:1,source:source,order:order,rect:rect,visible:true}
+}
+pub fn hd_fixture_binary(preset:str,frames:u64)->u8 needs {std.sys.Stdio} fails{std.sys.IoError}{
+    if frames<1||frames>120{return 2}
+    let w:u64=if preset=="720"{1280}else if preset=="1080"{1920}else{return 2}
+    let h:u64=if preset=="720"{720}else{1080}
+    let ow=w/5;let oh=h/5
+    let size=cueframe_core.SurfaceSize{width:w,height:h}
+    let solid=cueframe_core.SurfaceSize{width:1,height:1}
+    let store=cueframe_core.new_scene_store()
+    let first:Vec<cueframe_core.Edit>=[.AddScene(1),.AddSource(hd_source(10,.Display)),.AddSource(hd_source(11,.Image)),.AddLayer(hd_layer(20,10,0,hd_rect(0,0,w,h))),.AddLayer(hd_layer(21,11,1,hd_rect(0,0,ow,oh))),.Stage(1)]
+    if cueframe_core.apply(mut store,0,first,false)!=.Applied{return 2}
+    // One bounded output buffer and two 1-pixel original generated inputs.
+    // Full opaque background overwrites all pixels before overlay composition.
+    let output=Vec.filled<u8>(w*h*4,0)
+    let bg:Vec<u8>=[0,32,70,255]
+    let overlay:Vec<u8>=[210,0,120,255]
+    for frame in 0..frames{
+        bg[0]=(24+frame%40).to_u8()
+        overlay[1]=(80+frame%100).to_u8()
+        let rev=cueframe_core.revision(store)
+        let patch=hd_rect((frame*31)%(w-ow+1),(frame*17)%(h-oh+1),ow,oh)
+        if cueframe_core.apply(mut store,rev,[.Geometry(21,patch),.TakePreview],true)!=.Applied{return 2}
+        if cueframe_core.program_layer_count(store)!=2||cueframe_core.program_scene(store)!=1{return 2}
+        let .Some(a)=cueframe_core.program_layer_at(store,0)else{return 2}
+        let .Some(b)=cueframe_core.program_layer_at(store,1)else{return 2}
+        if a.source!=10||b.source!=11||a.order!=0||b.order!=1{return 2}
+        let .Composited(a_stats)=cueframe_core.compose_rgba8(bg,solid,mut output,size,a.rect,a.visible)else{return 2}
+        let .Composited(b_stats)=cueframe_core.compose_rgba8(overlay,solid,mut output,size,b.rect,b.visible)else{return 2}
+        if a_stats.touched!=w*h||b_stats.touched!=ow*oh{return 2}
+        std.sys.Stdio.write_out_no_sigpipe(output)?
+    }
+    0
+}

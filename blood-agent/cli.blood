@@ -1,0 +1,492 @@
+namespace cueframe_agent
+
+// Public read-only interface of this first migration slice. No capture, disk,
+// network, native credentials or mutable scene operations are exposed yet.
+pub fn capabilities_json() -> str {
+    "{\"schema_version\":1,\"name\":\"cueframe-core\",\"recording_policy\":true,\"scene_transactions\":true,\"pcm16_mixer_kernel\":true,\"capture\":false,\"encode\":false,\"stream\":false,\"screenshots\":false,\"persisted_scene_edits\":false,\"opt_in_ephemeral_draft_tools\":true,\"note\":\"pure dry-run policy only; no device or external side effects\"}"
+}
+
+pub fn input_schema() -> str {
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"height\":{\"type\":\"integer\",\"enum\":[360,720,1080]},\"fps\":{\"type\":\"integer\",\"enum\":[30]},\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":300},\"direct\":{\"type\":\"boolean\"},\"facecam\":{\"type\":\"boolean\"},\"separate\":{\"type\":\"boolean\"},\"audio_inputs\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2},\"mic_delay_ms\":{\"type\":\"integer\",\"minimum\":-500,\"maximum\":500}},\"required\":[\"height\",\"fps\",\"seconds\",\"direct\",\"facecam\",\"separate\",\"audio_inputs\",\"mic_delay_ms\"]}"
+}
+
+fn request_spec(c: std.json.Cursor) -> cueframe_core.Spec fails { std.json.Bad } {
+    // Iterate field names to reject unknown/duplicate fields before using them.
+    let seen: Vec<str> = []
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if seen.contains(key) { fail std.json.Bad { at: 0, expected: "strict recording fields", found: .Other } }
+        if !(key == "height" || key == "fps" || key == "seconds" || key == "direct" || key == "facecam" || key == "separate" || key == "audio_inputs" || key == "mic_delay_ms") { fail std.json.Bad { at: 0, expected: "strict recording fields", found: .Other } }
+        seen.push(key)
+    }
+    if seen.len() != 8 { fail std.json.Bad { at: 0, expected: "strict recording fields", found: .Other } }
+    cueframe_core.Spec {
+        height: c.field("height")?.as_u64()?,
+        fps: c.field("fps")?.as_u64()?,
+        seconds: c.field("seconds")?.as_u64()?,
+        direct: c.field("direct")?.as_bool()?,
+        facecam: c.field("facecam")?.as_bool()?,
+        separate: c.field("separate")?.as_bool()?,
+        audio_inputs: c.field("audio_inputs")?.as_u64()?,
+        mic_delay_ms: c.field("mic_delay_ms")?.as_i64()?,
+    }
+}
+
+pub fn validate_json(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let s = request_spec(c)?
+    if !cueframe_core.valid_spec(s) { return "{\"accepted\":false,\"dry_run\":true,\"reason\":\"unsupported recording profile or Direct combination\"}" }
+    let outputs = cueframe_core.expected_outputs(s)
+    let h = s.height
+    let width = h * 16 / 9
+    let duration = s.seconds
+    let fps = s.fps
+    "{\"accepted\":true,\"dry_run\":true,\"width\":$width,\"height\":$h,\"fps\":$fps,\"seconds\":$duration,\"expected_outputs\":$outputs,\"note\":\"Direct physical source may retain original dimensions; capture and encode not implemented in this core\"}"
+}
+
+
+fn exact_fields(c:std.json.Cursor, allowed:Vec<str>) -> bool fails { std.json.Bad } {
+    let seen:Vec<str>=[]
+    let fields=c
+    while fields.next_field()? is .Some(f) {
+        let key=f.key_str()?
+        if !allowed.contains(key) || seen.contains(key) {return false}
+        seen.push(key)
+    }
+    seen.len()==allowed.len()
+}
+
+pub fn receipt_json(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !exact_fields(c,["spec","host_success","stopped_by_user","receipt"])? {fail std.json.Bad {at:0,expected:"strict receipt envelope",found:.Other}}
+    let s=request_spec(c.field("spec")?)?
+    let host=c.field("host_success")?.as_bool()?
+    let early=c.field("stopped_by_user")?.as_bool()?
+    let r=c.field("receipt")?
+    if !exact_fields(r,["unique_outputs","headers_ok","frames_ok","audio_ok","duration_ms","dropped_frames","duplicates","complete_metrics"])? {fail std.json.Bad {at:0,expected:"strict receipt fields",found:.Other}}
+    let receipt=cueframe_core.Receipt {
+        unique_outputs:r.field("unique_outputs")?.as_u64()?,
+        headers_ok:r.field("headers_ok")?.as_bool()?,
+        frames_ok:r.field("frames_ok")?.as_bool()?,
+        audio_ok:r.field("audio_ok")?.as_bool()?,
+        duration_ms:r.field("duration_ms")?.as_u64()?,
+        dropped_frames:r.field("dropped_frames")?.as_u64()?,
+        duplicates:r.field("duplicates")?.as_bool()?,
+        complete_metrics:r.field("complete_metrics")?.as_bool()?,
+    }
+    let take=cueframe_core.new_take()
+    if cueframe_core.begin(mut take,1,s,true)!=.Applied { return "{\"accepted\":false,\"phase\":\"invalid_spec\"}" }
+    let _=cueframe_core.host_started(mut take,1)
+    if !host {
+        let _=cueframe_core.host_failed(mut take,1,receipt.unique_outputs>0)
+    } else {
+        if early { let _=cueframe_core.request_stop(mut take,1) }
+        let _=cueframe_core.host_finalizing(mut take,1)
+        let _=cueframe_core.host_finished(mut take,1,receipt)
+    }
+    let phase=if take.phase==.Complete { "complete" } else if take.phase==.Failed { "failed" } else { "needs_review" }
+    let accepted=if take.phase==.Complete {"true"} else {"false"}
+    let preserve=if take.preserve_partial {"true"} else {"false"}
+    "{\"accepted\":$accepted,\"phase\":\"$phase\",\"preserve_partial\":$preserve}"
+}
+
+// Typed dry-run scenario input; no real network, key or endpoint accepted.
+fn transport_name(name:str)->cueframe_core.Transport fails {std.json.Bad}{
+    match name{
+        "rtmp"=>.Rtmp,"rtmps"=>.Rtmps,"srt"=>.Srt,
+        _=>fail std.json.Bad{at:0,expected:"transport enum",found:.Other}
+    }
+}
+fn destination_phase(phase:cueframe_core.DestinationPhase)->str{
+    match phase{.Idle=>"idle",.Connecting=>"connecting",.Live=>"live",.Backoff=>"backoff",.Stopping=>"stopping",.Failed=>"failed"}
+}
+fn destination_code(code:cueframe_core.DestinationResult)->str{
+    match code{.Applied=>"applied",.ConfirmRequired=>"confirmation_required",.Invalid=>"invalid",.Stale=>"stale",.WrongPhase=>"wrong_phase",.DroppedOldest=>"dropped_oldest",.RetryLimit=>"retry_limit"}
+}
+fn dest_json(d:cueframe_core.Destination)->str{
+    let id=d.id;let phase=destination_phase(d.phase)
+    let session=d.session;let generation=d.generation;let attempt=d.attempt;let retry=d.retry_after_ms
+    let q=d.queued;let dropped=d.dropped;let sent=d.sent
+    "{\"id\":$id,\"phase\":\"$phase\",\"session\":$session,\"generation\":$generation,\"attempts\":$attempt,\"retry_after_ms\":$retry,\"queued\":$q,\"dropped\":$dropped,\"sent\":$sent}"
+}
+pub fn destination_simulation(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !exact_fields(c,["a_transport","b_transport","events"])?{fail std.json.Bad{at:0,expected:"strict simulation fields",found:.Other}}
+    let a=cueframe_core.new_destination(1,transport_name(c.field("a_transport")?.as_str()?)?)
+    let b=cueframe_core.new_destination(2,transport_name(c.field("b_transport")?.as_str()?)?)
+    let events=c.field("events")?
+    let outcomes="["
+    let n:u64=0
+    while events.next_elem()? is .Some(row){
+        if n>=512||!exact_fields(row,["id","session","generation","op","now_ms","confirmed"])?{fail std.json.Bad{at:0,expected:"bounded typed simulation event",found:.Other}}
+        let id=row.field("id")?.as_u64()?
+        let session=row.field("session")?.as_u64()?
+        let generation=row.field("generation")?.as_u64()?
+        let op=row.field("op")?.as_str()?
+        let now=row.field("now_ms")?.as_u64()?
+        let confirm=row.field("confirmed")?.as_bool()?
+        let code=if id==1{apply_dest(mut a,session,generation,op,now,confirm)?}else if id==2{apply_dest(mut b,session,generation,op,now,confirm)?}else{fail std.json.Bad{at:0,expected:"simulation ID 1 or 2",found:.Other}}
+        if n>0{outcomes.push(",")}
+        let name=destination_code(code)
+        outcomes.push("\"$name\"")
+        n+=1
+    }
+    outcomes.push("]")
+    let first=dest_json(a);let second=dest_json(b)
+    "{\"simulation\":true,\"external_effects\":false,\"outcomes\":$outcomes,\"destinations\":[$first,$second]}"
+}
+fn apply_dest(mut d:cueframe_core.Destination,session:u64,generation:u64,op:str,now:u64,confirm:bool)->cueframe_core.DestinationResult fails{std.json.Bad}{
+    match op{
+        "start"=>cueframe_core.destination_start(mut d,session,confirm),
+        "connected"=>cueframe_core.destination_connected(mut d,session,generation),
+        "disconnect"=>cueframe_core.destination_disconnect(mut d,session,generation,now),
+        "retry"=>cueframe_core.destination_retry(mut d,session,generation,now),
+        "enqueue"=>cueframe_core.destination_enqueue(mut d,session,generation),
+        "sent"=>cueframe_core.destination_sent(mut d,session,generation),
+        "stop"=>cueframe_core.destination_stop(mut d,session),
+        "stopped"=>cueframe_core.destination_stopped(mut d,session,generation),
+        _=>fail std.json.Bad{at:0,expected:"dry-run event enum",found:.Other}
+    }
+}
+fn rpc_result(id: str, body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"
+}
+
+fn rpc_error(id: str, code: i64, message: str) -> str {
+    let msg = std.json.encode(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$msg}}"
+}
+
+fn call_result(id: str, body: str) -> str {
+    let txt = std.json.encode(body)
+    rpc_result(id,"{\"content\":[{\"type\":\"text\",\"text\":$txt}],\"isError\":false}")
+}
+
+fn tool_error(id: str, message: str) -> str {
+    let txt = std.json.encode(message)
+    rpc_result(id,"{\"content\":[{\"type\":\"text\",\"text\":$txt}],\"isError\":true}")
+}
+
+@derive(Copy,Eq)
+enum McpMode { ReadOnly, Draft, LocalStudio }
+
+fn dispatch_rpc(mut draft: cueframe_core.SceneStore, mode:McpMode, c: std.json.Cursor, id: str) -> str fails { std.json.Bad } {
+    let draft_enabled=mode!=.ReadOnly
+    let local_studio=mode==.LocalStudio
+    if c.field("jsonrpc")?.as_str()? != "2.0" { return rpc_error(id,-32600,"Invalid Request") }
+    let method = c.field("method")?.as_str()?
+    if method == "initialize" {
+        let version = c.field("params")?.field("protocolVersion")?.as_str()?
+        let protocol = if version == "2024-11-05" || version == "2025-03-26" || version == "2025-06-18" || version == "2025-11-25" { version } else { "2025-11-25" }
+        return rpc_result(id,"{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"cueframe-core\",\"version\":\"0.1.0\"}}")
+    }
+    if method == "ping" { return rpc_result(id,"{}") }
+    if method == "tools/list" {
+        let schema = input_schema()
+        let extra = ""
+        if draft_enabled { extra.push(","); extra.push(draft_tools_json());extra.push(",");extra.push(project_tools_json()) }
+        if local_studio {extra.push(",");extra.push(local_studio_tools_json());extra.push(",");extra.push(delivery_tool_json());extra.push(",");extra.push(fixture_plan_tool_json());extra.push(",");extra.push(transition_clip_tool_json());extra.push(",");extra.push(offline_audio_tools_json());extra.push(",");extra.push(collection_tool_json())}
+        return rpc_result(id,"{\"tools\":[{\"name\":\"inspect_capabilities\",\"description\":\"Read the verified Blood core scope. No capture or external effects.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"validate_recording\",\"description\":\"Validate recording configuration only. No capture, encoding, or file writes.\",\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":true}}$extra]}")
+    }
+    if method == "tools/call" {
+        let p = c.field("params")?
+        let name = p.field("name")?.as_str()?
+        if name == "inspect_capabilities" { return call_result(id,capabilities_json()) }
+        if local_studio && name == "local_audio_eq_measure" {
+            let output=try{eq_once(p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid offline EQ input")}
+            return call_result(id,output)
+        }
+        if local_studio && name == "local_audio_dynamics_measure" {
+            let output=try{dynamics_once(p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid offline dynamics input")}
+            return call_result(id,output)
+        }
+        if local_studio && name == "local_transition_clip_plan" {
+            let output=try{transition_clip_json(p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid committed native transition clip plan")};return call_result(id,output)
+        }
+        if local_studio && name == "local_recording_plan" {
+            let output=try {fixture_plan(p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid fixed synthetic recorder plan")}
+            return call_result(id,output)
+        }
+        if local_studio && name=="local_collection_validate"{
+            let output=try{collection_validate(p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid named collection project metadata")}
+            return call_result(id,output)
+        }
+        if local_studio && name == "local_delivery_validate" {
+            let output=try {delivery_profile_batch(p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid offline delivery draft")}
+            return call_result(id,output)
+        }
+        if local_studio && name == "local_program_take" {
+            let output=try {local_studio_take(mut draft,p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid local synthetic take")}
+            return call_result(id,output)
+        }
+        if local_studio && name == "local_program_undo" {
+            let output=try {local_studio_undo(mut draft,p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid local synthetic undo")}
+            return call_result(id,output)
+        }
+        if local_studio && name == "local_studio_render" {
+            let output=try {local_studio_render(draft,p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid local synthetic render")}
+            return call_result(id,output)
+        }
+        if draft_enabled && name == "project_export" {
+            let empty:Vec<str>=[]
+            if !fields_match(p.field("arguments")?,empty)?{return tool_error(id,"Project export accepts no fields")}
+            let output=try {if local_studio{project_export_preview(draft)?}else{project_export(draft)?}}catch{std.json.Bad{..}=>return tool_error(id,"Collection exceeds portable capsule scope")}
+            return call_result(id,output)
+        }
+        if draft_enabled && name == "project_import" {
+            let output=try {project_import(mut draft,p.field("arguments")?)?}catch{std.json.Bad{..}=>return tool_error(id,"Invalid typed collection capsule")}
+            return call_result(id,output)
+        }
+        if draft_enabled && name == "draft_snapshot" {
+            let output=try {draft_snapshot(draft,p.field("arguments")?)?} catch {std.json.Bad{..}=>return tool_error(id,"Invalid snapshot page")}
+            return call_result(id,output)
+        }
+        if draft_enabled && name == "draft_status" { return call_result(id,status_json(draft)) }
+        if draft_enabled && name == "draft_apply" {
+            let output = try { draft_apply(mut draft,p.field("arguments")?)? } catch { std.json.Bad { .. } => return tool_error(id,"Invalid typed draft edit; original unchanged") }
+            return call_result(id,output)
+        }
+        if draft_enabled && name == "draft_undo" {
+            let output = try { draft_undo(mut draft,p.field("arguments")?)? } catch { std.json.Bad { .. } => return tool_error(id,"Invalid draft undo arguments") }
+            return call_result(id,output)
+        }
+        if name == "validate_recording" {
+            let output = try { validate_json(p.field("arguments")?)? } catch { std.json.Bad { .. } => return tool_error(id,"Invalid or incomplete recording arguments") }
+            return call_result(id,output)
+        }
+        return tool_error(id,"Tool not available in this read-only slice")
+    }
+    rpc_error(id,-32601,"Method not found")
+}
+
+pub fn rpc_line(line: str) -> str {
+    let draft = cueframe_core.new_scene_store()
+    rpc_line_with(mut draft,.ReadOnly,line)
+}
+
+fn rpc_line_with(mut draft: cueframe_core.SceneStore, mode:McpMode, line: str) -> str {
+    if line.len() > 16384 { return rpc_error("null",-32600,"Request exceeds 16 KiB") }
+    // Validate complete JSON and bounded depth before cursor field access.
+    let parsed = try { std.json.decode_value_bytes(line,32)? } catch { std.json.Bad { .. } => return rpc_error("null",-32700,"Parse error") }
+    let c = std.json.Cursor.new(line)
+    let id = try {
+        let .Some(field) = c.opt_field("id")? else { return "" }
+        let kind = field.kind()?
+        if kind is .Str || kind is .Number || kind is .Null {
+            std.text.from_utf8_slice(field.raw()?)?
+        } else { return rpc_error("null",-32600,"Invalid request ID") }
+    } catch {
+        std.json.Bad { .. } => return rpc_error("null",-32600,"Invalid Request"),
+        std.Malformed { .. } => return rpc_error("null",-32600,"Invalid request ID"),
+    }
+    let _ = parsed
+    try { dispatch_rpc(mut draft,mode,c,id)? } catch { std.json.Bad { .. } => rpc_error(id,-32602,"Invalid params") }
+}
+
+fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !s.is_empty() { std.sys.Stdio.write_out("$s\n")? }
+}
+
+priv fn serve_mcp(mode:McpMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let draft = cueframe_core.new_scene_store()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let line = std.bytes.Bytes.with_capacity(4096)
+    let overflow = false
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                if overflow { write_line(rpc_error("null",-32600,"Request exceeds 16 KiB"))? }
+                else {
+                    match (try line.to_str()) {
+                        .Ok(text) => {
+                            if text.is_empty() { write_line(rpc_error("null",-32700,"Parse error"))? }
+                            else if mode!=.ReadOnly { write_line(rpc_line_with(mut draft,mode,text))? }
+                            else { write_line(rpc_line(text))? }
+                        },
+                        .Err(_) => write_line(rpc_error("null",-32700,"Invalid UTF-8"))?,
+                    }
+                }
+                line.clear()
+                overflow = false
+            } else if line.len() < 16384 && !overflow {
+                line.push_byte(byte)
+            } else {
+                overflow = true
+            }
+        }
+        chunk.clear()
+    }
+    if overflow || !line.is_empty() { write_line(rpc_error("null",-32700,"Unterminated request"))? }
+}
+
+// A single EOF-delimited JSON request avoids OS command-line length limits.
+// Unlike line-delimited MCP, embedded JSON whitespace/newlines are preserved.
+// Bounded bytes and strict decoding keep the identical reference parser.
+priv fn compose_project_stdin(program:bool,workspace:bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let input = std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for byte in chunk.view_of() {
+            if input.len() >= 65_536 { return 2 }
+            input.push_byte(byte)
+        }
+        chunk.clear()
+    }
+    try {
+        let text = input.to_str()?
+        let _ = std.json.decode_value_bytes(text,32)?
+        let c = std.json.Cursor.new(text)
+        let output = if workspace {compose_workspace_reference(c,program)?}else if program { compose_program_reference(c)? } else { compose_project_reference(c)? }
+        write_line(output)?
+        0
+    } catch {
+        std.Malformed { .. } => 2,
+        std.json.Bad { .. } => 2,
+        _ => ?,
+    }
+}
+
+// Fixed 640x360 straight RGBA8. Header magic CFRG, version1, program flag,
+// width/height u16 LE, scene u64 LE, exact 921600 pixels (no JSON overhead).
+priv fn scaled_stdin(program:bool,workspace:bool)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for b in chunk.view_of(){if input.len()>=65536{return 2};input.push_byte(b)};chunk.clear()}
+    try{let text=input.to_str()?;let _=std.json.decode_value_bytes(text,32)?;let c=std.json.Cursor.new(text);let f=if workspace{compose_workspace_frame(c,program,5)?}else{compose_project_frame(c,program,5)?};if f.canvas.width!=640||f.canvas.height!=360||f.pixels.len()!=921600{return 2}
+        let header:Vec<u8>=[67,70,82,71,1,if program{1}else{0},128,2,104,1];for i in 0..8{header.push(((f.scene>>(i*8))&255).to_u8())};std.sys.Stdio.write_out_no_sigpipe(header)?;std.sys.Stdio.write_out_no_sigpipe(f.pixels)?;0
+    }catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}
+// Media workspace v4 only, dedicated cap; legacy JSON paths keep 64KiB.
+priv fn media_stdin(program:bool,scaled:bool)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for b in chunk.view_of(){if input.len()>=524288{return 2};input.push_byte(b)};chunk.clear()}
+    try{let text=input.to_str()?;let _=std.json.decode_value_bytes(text,32)?;let c=std.json.Cursor.new(text);let f=compose_media_workspace_frame(c,program,if scaled{5}else{1})?
+        if scaled{if f.canvas.width!=640||f.canvas.height!=360||f.pixels.len()!=921600{return 2};let header:Vec<u8>=[67,70,82,71,1,if program{1}else{0},128,2,104,1];for i in 0..8{header.push(((f.scene>>(i*8))&255).to_u8())};std.sys.Stdio.write_out_no_sigpipe(header)?;std.sys.Stdio.write_out_no_sigpipe(f.pixels)?}else{write_line(frame_json(f,program))?};0
+    }catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() == 1 && args[0] == "mcp" {
+            serve_mcp(.ReadOnly)?
+            0
+        } else if args.len() == 1 && args[0] == "mcp-draft" {
+            serve_mcp(.Draft)?
+            0
+        } else if args.len() == 1 && args[0] == "mcp-local-studio" {
+            serve_mcp(.LocalStudio)?
+            0
+        } else if args.len()==1&&args[0]=="move-layer-selection-stdin" {selection_move_stdin()?
+        } else if args.len()==1&&args[0]=="validate-collection-stdin" {collection_stdin()?
+        } else if args.len()==1&&args[0]=="validate-transition-clip-stdin" {transition_clip_stdin()?
+        } else if args.len() == 1 && args[0] == "validate-fixture-job-stdin" {
+            fixture_plan_stdin(true)?
+        } else if args.len() == 1 && args[0] == "validate-fixture-recording-stdin" {
+            fixture_plan_stdin(false)?
+        } else if args.len() == 1 && args[0] == "validate-delivery-profiles-stdin" {
+            delivery_profile_stdin()?
+        } else if args.len() == 1 && args[0] == "simulate-audio-capture-stream" {
+            audio_capture_stream()?
+        } else if args.len() == 1 && args[0] == "simulate-rtmp-packets" {
+            packet_simulation_stream(.Rtmp,.Rtmp)?
+        } else if args.len() == 1 && args[0] == "simulate-stream-packets" {
+            packet_simulation_stream(.Rtmps,.Srt)?
+        } else if args.len() == 1 && args[0] == "simulate-source-controller-stream" {
+            source_controller_stream()?
+        } else if args.len() == 1 && args[0] == "simulate-source-selection-stdin" {
+            selection_trace_stdin()?
+        } else if args.len() == 1 && args[0] == "simulate-capture-leases-stdin" {
+            capture_trace_stdin()?
+        } else if args.len() == 3 && args[0] == "compose-av-hd-fixture-binary" && args[2].len()<=3 {
+            let _=std.json.decode_value_bytes(args[2],2)?
+            av_fixture_hd(args[1],std.json.Cursor.new(args[2]).as_u64()?)?
+        } else if args.len() == 4 && args[0] == "color-grade-rgba8-binary" && args[1].len()<=4 && args[2].len()<=4 && args[3].len()<=4 {
+            for i in 1..4{let _=std.json.decode_value_bytes(args[i],2)?}
+            color_grade_binary(std.json.Cursor.new(args[1]).as_u64()?,std.json.Cursor.new(args[2]).as_u64()?,std.json.Cursor.new(args[3]).as_u64()?)?
+        } else if args.len()==3&&(args[0]=="transition-scaled-wipe-rgba8-binary"||args[0]=="transition-wipe-rgba8-binary")&&args[1].len()<=2 {
+            let _=std.json.decode_value_bytes(args[1],2)?;let high=args[0]=="transition-scaled-wipe-rgba8-binary";wipe_binary(std.json.Cursor.new(args[1]).as_u64()?,args[2],if high{640}else{128},if high{360}else{72})?
+        } else if args.len()==2&&args[0]=="transition-scaled-rgba8-binary"&&args[1].len()<=2 {
+            let _=std.json.decode_value_bytes(args[1],2)?;scaled_transition_binary(std.json.Cursor.new(args[1]).as_u64()?)?
+        } else if args.len() == 2 && args[0] == "transition-rgba8-binary" && args[1].len()<=2 {
+            let _=std.json.decode_value_bytes(args[1],2)?
+            transition_binary(std.json.Cursor.new(args[1]).as_u64()?)?
+        } else if args.len() == 2 && args[0] == "compose-av-fixture-binary" && args[1].len()<=3 {
+            let _=std.json.decode_value_bytes(args[1],2)?
+            av_fixture_binary(std.json.Cursor.new(args[1]).as_u64()?)?
+        } else if args.len() == 3 && args[0] == "compose-hd-fixture-binary" && args[2].len()<=3 {
+            let _=std.json.decode_value_bytes(args[2],2)?
+            let frames=std.json.Cursor.new(args[2]).as_u64()?
+            hd_fixture_binary(args[1],frames)?
+        } else if args.len() == 1 && args[0] == "compose-program-stream" {
+            program_fixture_stream()?
+            0
+        } else if args.len() == 2 && args[0] == "resample-pcm16-stream" && (args[1]=="44100"||args[1]=="48000") {
+            resample_stream(if args[1]=="44100"{44100}else{48000})?
+        } else if args.len() == 1 && args[0] == "eq-pcm16-stream" {
+            eq_stream()?
+            0
+        } else if args.len() == 1 && args[0] == "measure-eq-stdin" {
+            eq_stdin()?
+        } else if args.len() == 1 && args[0] == "dynamics-pcm16-stream" {
+            dynamics_stream()?
+            0
+        } else if args.len() == 1 && args[0] == "measure-dynamics-stdin" {
+            dynamics_stdin()?
+        } else if args.len() == 1 && args[0] == "ramp-pcm16-stream" {
+            gain_ramp_stream()?
+            0
+        } else if args.len() == 1 && args[0] == "mix-four-pcm16-stream" {
+            bus_stream()?
+            0
+        } else if args.len() == 1 && args[0] == "mix-pcm16-stream" {
+            pcm_stream()?
+            0
+        } else if args.len() == 1 && args[0] == "info" {
+            write_line(capabilities_json())?
+            0
+        } else if args.len() == 1 && args[0] == "schema" {
+            write_line(input_schema())?
+            0
+        } else if args.len()==1&&args[0]=="compose-media-preview-stdin" {media_stdin(false,false)?
+        } else if args.len()==1&&args[0]=="compose-media-program-stdin" {media_stdin(true,false)?
+        } else if args.len()==1&&args[0]=="compose-media-scaled-preview-stdin" {media_stdin(false,true)?
+        } else if args.len()==1&&args[0]=="compose-media-scaled-program-stdin" {media_stdin(true,true)?
+        } else if args.len()==1&&args[0]=="compose-scaled-project-preview-stdin" {scaled_stdin(false,false)?
+        } else if args.len()==1&&args[0]=="compose-scaled-project-program-stdin" {scaled_stdin(true,false)?
+        } else if args.len()==1&&args[0]=="compose-scaled-workspace-preview-stdin" {scaled_stdin(false,true)?
+        } else if args.len()==1&&args[0]=="compose-scaled-workspace-program-stdin" {scaled_stdin(true,true)?
+        } else if args.len() == 1 && args[0] == "compose-workspace-reference-stdin" {
+            compose_project_stdin(false,true)?
+        } else if args.len() == 1 && args[0] == "compose-workspace-program-stdin" {
+            compose_project_stdin(true,true)?
+        } else if args.len() == 1 && args[0] == "compose-project-reference-stdin" {
+            compose_project_stdin(false,false)?
+        } else if args.len() == 1 && args[0] == "compose-program-reference-stdin" {
+            compose_project_stdin(true,false)?
+        } else if args.len() == 2 && args[0] == "compose-project-reference" && args[1].len() <= 65_536 {
+            let _=std.json.decode_value_bytes(args[1],32)?
+            write_line(compose_project_reference(std.json.Cursor.new(args[1]))?)?
+            0
+        } else if args.len() == 2 && args[0] == "compose-scene-reference" && args[1].len() <= 65_536 {
+            let _=std.json.decode_value_bytes(args[1],32)?
+            write_line(compose_reference(std.json.Cursor.new(args[1]))?)?
+            0
+        } else if args.len() == 2 && args[0] == "simulate-destinations" && args[1].len() <= 65_536 {
+            let _=std.json.decode_value_bytes(args[1],32)?
+            write_line(destination_simulation(std.json.Cursor.new(args[1]))?)?
+            0
+        } else if args.len() == 2 && args[0] == "check-receipt" && args[1].len() <= 16384 {
+            let _ = std.json.decode_value_bytes(args[1],32)?
+            write_line(receipt_json(std.json.Cursor.new(args[1]))?)?
+            0
+        } else if args.len() == 2 && args[0] == "validate-recording" && args[1].len() <= 16384 {
+            let _ = std.json.decode_value_bytes(args[1],32)?
+            write_line(validate_json(std.json.Cursor.new(args[1]))?)?
+            0
+        } else {
+            std.sys.Stdio.write_out("Usage: cueframe-core info | schema | validate-recording JSON | check-receipt JSON | compose-scene-reference JSON | compose-project-reference JSON | compose-project-reference-stdin | compose-workspace-reference-stdin | compose-workspace-program-stdin | compose-program-reference-stdin | compose-program-stream | compose-hd-fixture-binary PRESET FRAMES | transition-rgba8-binary STEPS | color-grade-rgba8-binary SAT CONTRAST LIFT | compose-av-fixture-binary FRAMES | compose-av-hd-fixture-binary PRESET FRAMES | validate-fixture-job-stdin | validate-fixture-recording-stdin | validate-delivery-profiles-stdin | simulate-audio-capture-stream | simulate-rtmp-packets | simulate-stream-packets | simulate-source-controller-stream | simulate-source-selection-stdin | simulate-capture-leases-stdin | simulate-destinations JSON | mix-pcm16-stream | mix-four-pcm16-stream | resample-pcm16-stream RATE | ramp-pcm16-stream | dynamics-pcm16-stream | eq-pcm16-stream | measure-eq-stdin | measure-dynamics-stdin | mcp | mcp-draft | mcp-local-studio\n")?
+            2
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.json.Bad { .. } => 2,
+    }
+}

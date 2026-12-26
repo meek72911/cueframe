@@ -1,0 +1,24 @@
+# Native Blood HD Program: binary transport and real software recording
+
+Private development slice from the prior verified 128×72 synthetic recorder SHA `9154818d684ac9c2d65a8b3db93ccf1b09d7322747550abec15e8761f902230a`. No physical device, screen, microphone, camera, account, network/live broadcast or Windows runtime exercised. Reference Isocast recording left unchanged. This is an offline generated chart, **not capture**.
+
+- New `compose-hd-fixture-binary 720|1080 FRAMES` creates original color source and moving overlay in Blood, typed scene/store with explicit local Program snapshot, native nearest-neighbor opaque composition and one bounded reused output buffer. Emits only fixed-stride RGBA8 pixels (no JSON strings), preset 1280×720/1920×1080, 1–120 frames. Invalid preset/count refused.
+- Native raw-stream proof on shared Linux: 30 frames each exact against independent Python row/patch oracle. 720p 110,592,000 bytes exact, SHA `f488313ee034a3beca042a99b61b316b6dba170813b3a9e584ccac31461e4ffe`; 1080p 248,832,000 bytes exact, SHA `0293ac82cc3880367b90be1639b2748ca249badf31f8bff7bbc7dfb735316c09`. All 60 frames distinct. 5 invalid preset/count refusals. Observed raw pipe-read p50/p95: 720p 9.29/27.96ms; 1080p 19.52/27.91ms. Includes scheduler, producer/consumer and pipe backpressure; not hardware display FPS or isolated kernel timing.
+- Explicit host CLI `cueframe blood-record-hd-fixture CORE FFMPEG NEW_FILE.mkv 720|1080 FRAMES [--cancel-stdin]`: actual native raw output frames checked against a bounded per-frame independent Rust oracle, pipe to local trusted software FFmpeg FFV1 (encoder threads2, output raw decode threads2), no audio. Same exclusive partial file and atomic hard-link output protection; 32MiB file cap; no arbitrary path except explicitly selected local executables and output; user-controlled private directory required. POSIX rejects group/world-writable directory and mode0600 temp file; Windows requires trusted caller-owned directory ACL. No hostile shared directory tamper guarantee. Frame channels capacity1, native one reused frame buffer, no entire HD recording retained in RAM. Per-stage timeouts 5s, 120s generation stage, 30s decode verification. Exact full decoded frame verification against independent chart before final publication; cancellation finalizes completed partial, never final name. No signal-level cancellation guarantee.
+- Actual 12/12 full recording acceptance on Linux, independent FFprobe/FFmpeg decoded all bytes equal to raw hashes above, both 30 frames and 30fps timestamps max PTS deviation 0.334ms, silent. 720p offline elapsed 1.568s for one-second clip; 1080p 3.115s. Thus **not realtime encoding** even though native raw frame generation was faster in its isolated benchmark. Software FFV1 encoding/pipe is a material bottleneck, measured pipe write/ack p95 43.7/81.3ms, receive waits 47.6/38.0ms. Includes final decode validation 494/724ms. No comparison with OBS hardware encoder or live capture.
+- Owned process-tree sampled RSS 252.38MB (720p) / 645.57MB (1080p), 20ms sampling, shared mapped pages may be double-counted; sampled CPU time lower bound 3.43/7.18 CPU-s, approx 2.18/2.30 sampled CPU cores average over wall interval. This is a sum across host/observed descendants, not unique RAM, GPU, full profiler or physical device measurement. Sources are generated flat colors, not a real game workload. Further native adapter and hardware encoder development necessary.
+- Existing filename refused unchanged at each preset; invalid preset/count no final; actual HD cancel after12 frames preserved verified decodable partial, no final. Group/world-writable directory refused on POSIX. The new Windows workflow contains same private synthetic tests and program recording proof allowlist, but requires specific approval and a genuine Windows SDK/MSVC runner; do not infer Windows support from Linux.
+
+Official Windows WGC/DXGI/WASAPI/media foundation capture boundary and source-specific acceptance plan are in [Program recording](Blood-Program-Recording.md#next-native-windows-capture-boundary-design-only). Actual Windows capture awaits native toolchain/runner, explicit source picker, lifetime-bound GPU frame handles, device loss/recovery and authorized hardware/permission testing. Full game/desktop/mic/stream is not implemented in this slice.
+
+Actual reproducible local checks with official Blood0.0.23, Clang19, Rust1.90, trusted FFmpeg/FFprobe, Python and psutil:
+
+```sh
+blood check && blood lint && blood test --release --engine native
+BLOOD_CPU=generic blood build cueframe_agent.main -o cueframe-core
+cargo test --locked && cargo build --release --locked
+export CUEFRAME_CORE_BIN="$PWD/cueframe-core"
+python tests/hd_fixture_binary.py
+mkdir new-proof
+python tests/hd_program_recording.py "$PWD/new-proof"
+```

@@ -9,10 +9,20 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def header_fixture():
+    """Top-level box fixture, not playable video. The review test substitutes real MP4."""
+    def box(kind, payload):
+        return struct.pack(">I4s", 8 + len(payload), kind) + payload
+    return (box(b"ftyp", b"isom" + bytes(4))
+            + box(b"mdat", b"simulated data only")
+            + box(b"moov", box(b"free", b"")))
 
 
 def fixture():
@@ -122,7 +132,7 @@ def fixture():
             files = []
             for src in (["main-video"] if direct else ["program", "main-video", "facecam"]):
                 path = folder / (src + ".mp4")
-                path.write_bytes(b"simulated data only")
+                path.write_bytes(header_fixture())
                 files.append(dict(path=str(path), frames=300, source=src, audio=["voice", "game"],
                                   dropped_frames=0, audio_dropouts=0))
             result = dict(folder=str(folder), duration_seconds=10, errors=[], warnings=[], files=files)

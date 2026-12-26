@@ -1,0 +1,80 @@
+namespace cueframe_agent
+
+// Dedicated offline PCM block transform. Bounded ndjson one block; no capture,
+// media file, model, path, network or live output API. No per-block spawning.
+fn bad_pcm()->std.json.Bad{
+    std.json.Bad{at:0,expected:"strict bounded PCM16 block",found:.Other}
+}
+fn pcm_fields(c:std.json.Cursor,allowed:Vec<str>)->bool fails{std.json.Bad}{
+    let seen:Vec<str>=[]
+    let fields=c
+    while fields.next_field()? is .Some(f){
+        let key=f.key_str()?
+        if !allowed.contains(key)||seen.contains(key){return false}
+        seen.push(key)
+    }
+    seen.len()==allowed.len()
+}
+fn samples(c:std.json.Cursor)->Vec<i16> fails{std.json.Bad}{
+    let data:Vec<i16>=[]
+    let rows=c
+    while rows.next_elem()? is .Some(v){
+        let s=v.as_i64()?
+        if s< -32768||s>32767||data.len()>=1024{fail bad_pcm()}
+        data.push(s.to_i16())
+    }
+    if data.is_empty()||data.len()%2!=0{fail bad_pcm()}
+    data
+}
+fn channel(c:std.json.Cursor)->cueframe_core.Channel fails{std.json.Bad}{
+    if !pcm_fields(c,["gain_q15","muted"])?{fail bad_pcm()}
+    let gain=c.field("gain_q15")?.as_u64()?
+    if gain>65536{fail bad_pcm()}
+    cueframe_core.Channel{gain_q15:gain.to_u32(),muted:c.field("muted")?.as_bool()?}
+}
+pub fn pcm_block(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !pcm_fields(c,["a","b","channel_a","channel_b"])?{fail bad_pcm()}
+    let a=samples(c.field("a")?)?
+    let b=samples(c.field("b")?)?
+    if a.len()!=b.len(){fail bad_pcm()}
+    let ca=channel(c.field("channel_a")?)?
+    let cb=channel(c.field("channel_b")?)?
+    let out=Vec.filled<i16>(a.len(),0)
+    let .Mixed(stats)=cueframe_core.mix_stereo_pcm16(a,b,mut out,ca,cb) else {fail bad_pcm()}
+    let result="["
+    for i in 0..out.len(){
+        if i>0{result.push(",")}
+        let s=out[i].to_i64()
+        result.push("$s")
+    }
+    result.push("]")
+    let frames=stats.frames
+    let peak_a=stats.peak_a;let peak_b=stats.peak_b;let peak_out=stats.peak_out;let clips=stats.clipped_samples
+    "{\"ok\":true,\"pcm16le_interleaved\":$result,\"frames\":$frames,\"peak_a\":$peak_a,\"peak_b\":$peak_b,\"peak_out\":$peak_out,\"clipped_samples\":$clips}"
+}
+pub fn pcm_stream() needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096)
+    let line=std.bytes.Bytes.with_capacity(4096)
+    let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let text=line.to_str()?
+                        let _=std.json.decode_value_bytes(text,16)?
+                        pcm_block(std.json.Cursor.new(text))?
+                    }catch{
+                        std.Malformed{..}=>"{\"ok\":false}",
+                        std.json.Bad{..}=>"{\"ok\":false}",
+                    }
+                }
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear()
+                overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+}

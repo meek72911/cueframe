@@ -1,0 +1,25 @@
+namespace cueframe_core
+test "temporary multi-layer selection moves atomically and one undo restores both without changing frozen Program"{
+    let store=new_scene_store();let a=Layer{id:1,scene:1,source:2,rect:rect_720(),order:0,visible:true}
+    let b=Layer{id:2,scene:1,source:2,rect:Rect{x:7,y:9,width:20,height:30,crop_left:2,crop_top:3,crop_right:1,crop_bottom:2,opacity_permille:800},order:1,visible:false}
+    let c=Layer{id:3,scene:2,source:2,rect:rect_720(),order:0,visible:true};let source=Source{id:2,kind:.Image,grade:neutral_grade(),audio:Audio{gain_centidb:0,muted:false}}
+    assert apply(mut store,0,[.AddScene(1),.AddScene(2),.AddSource(source),.AddLayer(a),.AddLayer(b),.AddLayer(c),.Stage(1)],false)==.Applied
+    assert apply(mut store,1,[.TakePreview],true)==.Applied
+    assert move_layer_selection(mut store,1,1,[1,2],3,-4)==.StaleRevision
+    assert move_layer_selection(mut store,2,1,[1,1],3,-4)==.Duplicate
+    assert move_layer_selection(mut store,2,1,[1,3],3,-4)==.Invalid
+    assert move_layer_selection(mut store,2,1,[1,99],3,-4)==.Missing
+    assert move_layer_selection(mut store,2,1,[1,2],16384,0)==.Invalid
+    assert move_layer_selection(mut store,2,1,[1,2],0,0)==.Invalid
+    assert revision(store)==2&&find_layer(store,1)==.Some(a)&&find_layer(store,2)==.Some(b)
+    assert apply(mut store,2,[.LockLayer(2,true)],false)==.Applied
+    assert move_layer_selection(mut store,3,1,[1,2],3,-4)==.Locked
+    assert revision(store)==3&&find_layer(store,1)==.Some(a)&&find_layer(store,2)==.Some(b)
+    assert apply(mut store,3,[.LockLayer(2,false)],false)==.Applied
+    assert move_layer_selection(mut store,4,1,[2,1],3,-4)==.Applied
+    let am=a;am.rect.x=3;am.rect.y= -4;let bm=b;bm.rect.x=10;bm.rect.y=5
+    assert revision(store)==5&&find_layer(store,1)==.Some(am)&&find_layer(store,2)==.Some(bm)&&find_layer(store,3)==.Some(c)
+    assert program_layer_at(store,0)==.Some(a)&&program_layer_at(store,1)==.Some(b)
+    assert undo(mut store,5,false)==.Applied
+    assert revision(store)==6&&find_layer(store,1)==.Some(a)&&find_layer(store,2)==.Some(b)&&program_layer_at(store,0)==.Some(a)
+}

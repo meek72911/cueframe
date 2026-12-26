@@ -1,0 +1,29 @@
+namespace cueframe_core
+fn profile_fixture(id:u64)->DeliveryProfile{DeliveryProfile{id:id,target:.Youtube,transport:.Rtmps,height:720,fps:30,bitrate_kbps:2500,audio_kbps:128,keyframe_seconds:2}}
+test "profile store atomic bounds and one selected target"{
+    let s=new_profile_store()
+    for id in 1..5{assert profile_upsert(mut s,id-1,profile_fixture(id))==.Applied}
+    assert profile_count(s)==4
+    assert profile_upsert(mut s,4,profile_fixture(5))==.Capacity
+    assert profile_revision(s)==4
+    assert profile_choose(mut s,4,2)==.Applied
+    assert profile_selected(s)==.Some(profile_fixture(2))
+    assert profile_remove(mut s,5,2)==.Applied
+    assert profile_selected(s) is .None
+}
+test "profile changes cancel exact pending rehearsal and consent is one shot"{
+    let s=new_profile_store()
+    assert profile_upsert(mut s,0,profile_fixture(1))==.Applied
+    assert profile_choose(mut s,1,1)==.Applied
+    let .Proposed(a)=profile_propose(mut s,2)else{assert false}
+    let changed=profile_fixture(1);changed.bitrate_kbps=4500
+    assert profile_upsert(mut s,2,changed)==.Applied
+    assert profile_confirm_rehearsal(mut s,2,a.ticket,true)==.Stale
+    assert profile_confirm_rehearsal(mut s,3,a.ticket,true)==.Missing
+    let .Proposed(b)=profile_propose(mut s,3)else{assert false}
+    assert profile_confirm_rehearsal(mut s,3,b.ticket,false)==.Denied
+    assert profile_confirm_rehearsal(mut s,3,b.ticket,true)==.Missing
+    let .Proposed(c)=profile_propose(mut s,3)else{assert false}
+    assert profile_confirm_rehearsal(mut s,3,c.ticket,true)==.Allowed(changed)
+    assert profile_confirm_rehearsal(mut s,3,c.ticket,true)==.Missing
+}

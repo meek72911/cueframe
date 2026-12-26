@@ -1,0 +1,77 @@
+namespace cueframe_core
+// Original generic monochrome block glyphs for low-resolution reference overlay.
+// Raster pixels only; no system font, shaping, Unicode or typographic claim.
+fn glyph_mask(code:u8)->Option<u64>{
+    match code{
+        65=>.Some(18842895918),
+        66=>.Some(16694887983),
+        67=>.Some(32246891582),
+        68=>.Some(16694953519),
+        69=>.Some(33321092159),
+        70=>.Some(1108837439),
+        71=>.Some(32801457214),
+        72=>.Some(18842895921),
+        73=>.Some(33424543903),
+        74=>.Some(6754148636),
+        75=>.Some(18560947505),
+        76=>.Some(33320633377),
+        77=>.Some(18842441585),
+        78=>.Some(18842703473),
+        79=>.Some(15621211694),
+        80=>.Some(1108854319),
+        81=>.Some(23946905134),
+        82=>.Some(18561353263),
+        83=>.Some(16660235326),
+        84=>.Some(4433514655),
+        85=>.Some(15621211697),
+        86=>.Some(4648912433),
+        87=>.Some(19182175793),
+        88=>.Some(18834663985),
+        89=>.Some(4433521201),
+        90=>.Some(33321787935),
+        48=>.Some(15623448110),
+        49=>.Some(15170932932),
+        50=>.Some(33357578798),
+        51=>.Some(16660251151),
+        52=>.Some(8891181448),
+        53=>.Some(16660268095),
+        54=>.Some(15621129262),
+        55=>.Some(2216829471),
+        56=>.Some(15621113390),
+        57=>.Some(15587034670),
+        32=>.Some(0),
+        45=>.Some(1015808),
+        95=>.Some(33285996544),
+        46=>.Some(4429185024),
+        33=>.Some(4429320324),
+        63=>.Some(4299571758),
+        58=>.Some(138416256),
+        47=>.Some(1143087376),
+        _=>.None
+    }
+}
+pub fn text_overlay_size(codes:[u8],scale:u64)->Option<SurfaceSize>{
+    if codes.len()==0||codes.len()>20||scale<1||scale>2{return .None}
+    let width=(codes.len()*6-1)*scale;let height=7*scale
+    if width>120{return .None}
+    let visible=false
+    for c in codes{let .Some(m)=glyph_mask(c)else{return .None};if m!=0{visible=true}}
+    if !visible{return .None}
+    .Some(SurfaceSize{width:width,height:height})
+}
+pub fn text_overlay_rgba8(codes:[u8],scale:u64,color:[u8],mut out:[u8])->bool{
+    let .Some(size)=text_overlay_size(codes,scale)else{return false}
+    if color.len()!=4||color[3]==0||out.len()!=size.width*size.height*4{return false}
+    for value in mut out{value=0}
+    for i in 0..codes.len(){
+        let .Some(mask)=glyph_mask(codes[i])else{return false}
+        for y in 0..7{for x in 0..5{
+            if ((mask>>(y*5+x))&1)==0{continue}
+            for sy in 0..scale{for sx in 0..scale{
+                let at=((y*scale+sy)*size.width+(i*6+x)*scale+sx)*4
+                for k in 0..4{out[at+k]=color[k]}
+            }}
+        }}
+    }
+    true
+}

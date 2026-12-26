@@ -1,0 +1,17 @@
+# Blood policy integration (optional phase two)
+
+The existing `cueframe isocast ENGINE FOLDER --headless` launcher still uses the original Rust/Isocast adapter. The separate local opt-in launcher is:
+
+    cueframe isocast-blood ENGINE FOLDER BLOOD_CORE --headless
+
+Select verified local executable files. Never let browser/MCP users supply either executable path. This does not replace Isocast's capture/encode/compositor. The adapter translates an already validated setup into the eight typed, scalar Blood Spec fields. Before output-folder creation, before device enumeration, and before recording, Blood validates the target size, duration, number of audio sources and Direct restrictions. No credentials, device names, capture handles or paths reach Blood. Failure to launch, invalid output or policy refusal blocks this opt-in local take. The existing adapter remains the default.
+
+After an actual host report, the Rust bridge validates output paths/MP4 top-level markers and maps a bounded typed receipt into Blood's Take state machine. An unavailable validator or rejected receipt can only downgrade the original Rust result, never upgrade it or delete user files. Host failure, wrong output count, invalid headers, missing metrics/audio, duplicates, frame drops or inconsistent duration are not clean receipts. The receipt is a replayed summary of the host result (not a real-time media control state machine or independent capture telemetry). Subprocess calls are off the per-frame/audio hot paths; bounded response 8 KiB, timeout five seconds plus bounded output drain. Trusted launcher and trusted local output directory assumption remains.
+
+`draft_snapshot` is available only under `mcp-draft` and returns one collection page (scene IDs, source type/audio metadata, or full layer rectangle/crop/order/visibility). Offset 0–512, page limit 1–16; default MCP remains read-only with no mutable scene access. Snapshot is the exact current in-process typed draft, not scene state of a live Isocast session. Concurrent independent processes do not share draft state; conflict rejection only within the same process. Revision changes, failed atomic edits, actual fields and undo are tested through the official Python MCP client.
+
+## Proof
+- Local Linux Blood compiler 0.0.23 and Rust release build; no linked Windows binary from this slice.
+- `CUEFRAME_CORE_BIN=/path/to/core python tests/blood_core_mcp.py`: actual six read-only and six isolated draft protocol clients. Strict receipt fields, stale concurrent edits, bounded actual geometry/visibility/source snapshots, failed transaction and undo.
+- `python tests/recording_integrity.py /path/to/core`: two local FFmpeg-generated 10-second synthetic captures using the opt-in path, 300 decoded H.264 frames each at 720p30 and 1080p30; latter synthetic AAC audio. Exact previous fixture hashes, monotonic packet PTS/DTS, zero-ms synthetic endpoint duration mismatch. Illegal Direct audio combination and missing policy fail closed before capture; inconsistent host-duration report downgrades to needs_review with MP4 preserved. `python tests/recording_integrity.py` verifies unchanged default path. No actual device, real Isocast, GPU, network destination or LLM.
+- The next slice needs lifetime capture events and actual native media adapters. The isolated PCM16 mixer remains a tested kernel, not yet wired to live audio. Do not interpret a successful MP4 header check or synthetic capture as Windows playback performance or production OBS parity.

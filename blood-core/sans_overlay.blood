@@ -1,0 +1,58 @@
+namespace cueframe_core
+// Native deterministic 4x4 nonzero-winding coverage of OFL outline data.
+// ASCII, no kerning/shaping/hinting, fixed line box. No runtime font or network.
+@derive(Copy)
+struct SansLayout {size:SurfaceSize,origin:i64}
+fn sans_glyph(code:u8,weight:u64)->Vec<i64>{if weight==400{sans_regular(code)}else{sans_bold(code)}}
+fn sans_layout(codes:[u8],font_size:u64,weight:u64,width:u64,alignment:u64)->Option<SansLayout>{
+    if codes.len()==0||codes.len()>20||font_size<8||font_size>24||(weight!=400&&weight!=700)||width<4||width>120||alignment>2{return .None}
+    let x:i64=0;let left:i64=0;let right:i64=0;let visible=false
+    for code in codes{let g=sans_glyph(code,weight);if g.len()<5{return .None};if g.len()>5{visible=true;left=std.num.min<i64>(left,x+g[1]);right=std.num.max<i64>(right,x+g[3])};x+=g[0]}
+    if !visible{return .None};right=std.num.max<i64>(right,x)
+    let box_units=width.to_i64()*1000;let text_units=(right-left)*font_size.to_i64();if text_units>box_units{return .None}
+    let spare=box_units-text_units;let offset=if alignment==0{0}else if alignment==1{spare/2}else{spare}
+    let height:u64=33;let origin=(offset-left*font_size.to_i64())*8
+    .Some(SansLayout{size:SurfaceSize{width:width,height:height},origin:origin})
+}
+pub fn sans_overlay_size(codes:[u8],font_size:u64,weight:u64,width:u64,alignment:u64)->Option<SurfaceSize>{
+    let .Some(layout)=sans_layout(codes,font_size,weight,width,alignment)else{return .None};.Some(layout.size)
+}
+// Coordinates in eighth-pixel thousandths. Precompute finite active edges
+// per sample row. Integer intersection numerator/positive denominator avoids
+// float rounding and preserves the original half-open nonzero winding rule.
+pub fn sans_overlay_rgba8(codes:[u8],font_size:u64,weight:u64,width:u64,alignment:u64,color:[u8],mut out:[u8])->bool{
+    sans_overlay_scaled(codes,font_size,weight,width,alignment,color,mut out,1)
+}
+// Explicit target factor5 rerasterizes from outlines, never stretches existing pixels.
+pub fn sans_overlay_scaled(codes:[u8],font_size:u64,weight:u64,width:u64,alignment:u64,color:[u8],mut out:[u8],resolution:u64)->bool{
+    if resolution!=1&&resolution!=5{return false}
+    let .Some(layout)=sans_layout(codes,font_size,weight,width,alignment)else{return false};let size=SurfaceSize{width:layout.size.width*resolution,height:layout.size.height*resolution}
+    if color.len()!=4||color[3]==0||out.len()!=size.width*size.height*4||out.len()>16384*resolution*resolution{return false}
+    let mask=Vec.filled<u64>(size.width*size.height,0);let factor=font_size.to_i64()*8*resolution.to_i64();let baseline=1069*factor+(33000-1362*font_size.to_i64())*4*resolution.to_i64();let offset:i64=layout.origin*resolution.to_i64()
+    for code in codes{
+        let g=sans_glyph(code,weight);if g.len()<5{return false}
+        if g.len()>5{
+            let left=std.num.max<i64>(0,(offset+g[1]*factor)/8000).to_u64();let right=std.num.min<i64>(size.width.to_i64(),(offset+g[3]*factor+7999)/8000).to_u64()
+            let top=std.num.max<i64>(0,(baseline-g[4]*factor)/8000).to_u64();let bottom=std.num.min<i64>(size.height.to_i64(),(baseline-g[2]*factor+7999)/8000).to_u64()
+            let edges=Vec.filled<i64>(g.len()-5,0);let ecount=edges.len()/4
+            for e in 0..ecount{let j=e*4;edges[j]=g[j+5]*factor+offset;edges[j+1]=baseline-g[j+6]*factor;edges[j+2]=g[j+7]*factor+offset;edges[j+3]=baseline-g[j+8]*factor}
+            let crossings=Vec.filled<i64>(ecount*3,0)
+            for py in top..bottom{for sy in 0..4{
+                let y=(py*8+sy*2+1).to_i64()*1000;let n:u64=0
+                for e in 0..ecount{let j=e*4;let ax=edges[j];let ay=edges[j+1];let bx=edges[j+2];let by=edges[j+3]
+                    if ay<=y&&by>y{let den=by-ay;crossings[n*3]=ax*den+(bx-ax)*(y-ay);crossings[n*3+1]=den;crossings[n*3+2]=1;n+=1}
+                    else if by<=y&&ay>y{let den=ay-by;crossings[n*3]=bx*den+(ax-bx)*(y-by);crossings[n*3+1]=den;crossings[n*3+2]=-1;n+=1}
+                }
+                if n==0{continue}
+                for px in left..right{for sx in 0..4{
+                    let bit=(1u64<<(sy*4+sx));let at=py*size.width+px;if (mask[at]&bit)!=0{continue}
+                    let x=(px*8+sx*2+1).to_i64()*1000;let winding:i64=0
+                    for k in 0..n{let j=k*3;if crossings[j]>x*crossings[j+1]{winding+=crossings[j+2]}}
+                    if winding!=0{mask[at]|=bit}
+                }}
+            }}
+        };offset+=g[0]*factor
+    }
+    for i in 0..mask.len(){let count:u64=0;for b in 0..16{if ((mask[i]>>b)&1)!=0{count+=1}};let at=i*4;let a=(color[3].to_u64()*count+8)/16;if a>0{out[at]=color[0];out[at+1]=color[1];out[at+2]=color[2];out[at+3]=a.to_u8()}else{out[at]=0;out[at+1]=0;out[at+2]=0;out[at+3]=0}}
+    true
+}

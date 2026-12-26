@@ -1,0 +1,18 @@
+namespace cueframe_agent
+
+test "typed strict recording JSON" {
+    let valid = "{\"height\":720,\"fps\":30,\"seconds\":30,\"direct\":false,\"facecam\":false,\"separate\":false,\"audio_inputs\":0,\"mic_delay_ms\":0}"
+    let answer = validate_json(std.json.Cursor.new(valid))?
+    assert answer.contains("\"accepted\":true")
+    assert answer.contains("\"expected_outputs\":1")
+    assert validate_json(std.json.Cursor.new("{\"height\":720,\"fps\":30,\"seconds\":30,\"direct\":true,\"facecam\":true,\"separate\":false,\"audio_inputs\":0,\"mic_delay_ms\":0}"))?.contains("\"accepted\":false")
+    assert (try validate_json(std.json.Cursor.new("{}"))).is_err()
+    assert (try validate_json(std.json.Cursor.new("{\"height\":720,\"fps\":30,\"seconds\":30,\"direct\":false,\"facecam\":false,\"separate\":false,\"audio_inputs\":0,\"mic_delay_ms\":0,\"stream\":\"bad\"}"))).is_err()
+}
+test "MCP requests do not expose live or device actions" {
+    assert rpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").contains("validate_recording")
+    assert !rpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").contains("start_stream")
+    assert rpc_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_empty()
+    assert rpc_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"start_stream\"}}").contains("\"isError\":true")
+    assert rpc_line("malformed").contains("-32700")
+}

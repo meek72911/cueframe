@@ -1,0 +1,20 @@
+namespace cueframe_agent
+test "collection names bounded exact and case insensitive"{
+    assert collection_name_ok("Scene A-01")
+    assert !collection_name_ok(" Scene")
+    assert !collection_name_ok("Scene ")
+    assert !collection_name_ok("../")
+    assert !collection_name_ok(" ")
+    assert !collection_name_ok("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz")
+    assert collection_same_name("Scene_A","scene_a")
+    assert !collection_same_name("Scene_A","Scene_B")
+}
+test "collection exact project admission and metadata not render claim"{
+    let p="{\"schema_version\":1,\"scenes\":[1],\"sources\":[],\"layers\":[],\"preview\":1}"
+    assert collection_project_admit(p)?
+    assert !(try collection_project_admit("{\"schema_version\":1,\"scenes\":[1],\"sources\":[],\"layers\":[],\"preview\":1,\"preview\":1}")).is_ok()
+    let body="{\"collection_version\":1,\"entries\":[]}"
+    let r=collection_validate(std.json.Cursor.new(body))?
+    assert r.contains("\"entries\":0")&&r.contains("\"render_validated\":false")
+    assert (try collection_validate(std.json.Cursor.new("{\"collection_version\":1,\"entries\":[],\"entries\":[]}"))).is_err()
+}

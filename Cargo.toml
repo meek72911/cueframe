@@ -8,6 +8,7 @@ publish = false
 serde_json = "1.0"
 tiny_http = "0.12"
 getrandom = "0.3"
+sha2 = "=0.10.9"
 [profile.release]
 strip = true
 lto = true

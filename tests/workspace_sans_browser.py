@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Actual native outline overlay, independent pixels, editable portable v3 and frozen Program."""
+import hashlib,json,os,pathlib,queue,re,subprocess,sys,threading
+from playwright.sync_api import sync_playwright,expect
+from workspace_sans_native import oracle
+R=pathlib.Path(__file__).resolve().parents[1];B=pathlib.Path(sys.argv[1]).resolve();D=pathlib.Path(sys.argv[2]).resolve();D.mkdir(parents=True,exist_ok=True);H=R/('target/release/cueframe.exe' if os.name=='nt' else 'target/release/cueframe');p=subprocess.Popen([str(H),'blood-preview',str(B),'--headless'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,text=True);checks=[]
+def gate(label,ok):assert ok,label;checks.append(label)
+def placed(binding):
+ raw=oracle(''.join(map(chr,binding['codes'])),binding['font_size'],binding['weight'],binding['width'],binding['alignment'],binding['rgba']);out=bytearray(128*72*4)
+ for y in range(33):out[((y+4)*128+4)*4:((y+4)*128+4+binding['width'])*4]=raw[y*binding['width']*4:(y+1)*binding['width']*4]
+ return bytes(out)
+try:
+ q=queue.Queue();threading.Thread(target=lambda:q.put(p.stdout.readline()),daemon=True).start();url=q.get(timeout=10).strip();assert url.startswith('http://127.0.0.1:')
+ with sync_playwright() as pw:
+  br=pw.chromium.launch(executable_path=os.environ['CHROMIUM_EXECUTABLE'],headless=True,args=['--no-sandbox'] if os.name!='nt' else []);page=br.new_page(viewport={'width':1440,'height':1000},accept_downloads=True);errors=[];requests=[];page.on('pageerror',lambda e:errors.append(str(e)));page.on('request',lambda r:requests.append(r.url));page.goto(url)
+  def ready(n):expect(page.locator('#status')).to_have_text(re.compile(f'Scene {n}.*Blood'),timeout=15000)
+  def pix(id):return bytes(page.locator('#'+id).evaluate("e=>Array.from(e.getContext('2d').getImageData(0,0,128,72).data)"))
+  def capsule():return json.loads(page.locator('#project').input_value())
+  def apply():
+   with page.expect_response(lambda r:r.url==url+'render',timeout=15000) as response:page.locator('#applyText').click()
+   r=response.value;assert r.ok,r.text();ready(3);return bytes(r.json()['rgba'])
+  ready(1);gate('outline is default and legacy explicit',page.locator('#textTypeface').input_value()=='sans' and page.locator('#textSize').is_visible() and not page.locator('#textScale').is_visible());page.locator('#take').click();expect(page.locator('#programStatus')).to_have_text(re.compile('Take 1.*Blood'));old=pix('program');page.locator('#addScene').click();ready(3);page.locator('#textInput').fill('Live now');page.locator('#textSize').fill('16');page.locator('#textBox').fill('96');page.locator('#textWeight').select_option('400');page.locator('#textAlign').select_option('1');page.locator('#textColor').fill('#ffffff');apply();w=capsule();t=w['texts'][0];gate('strict v3 lower/upper case preserved, controls exact',w['workspace_version']==3 and t=={'id':101,'codes':list(map(ord,'Live now')),'font_size':16,'weight':400,'width':96,'alignment':1,'rgba':[255,255,255,255]});gate('source alone preserves Program',pix('program')==old)
+  page.locator('#sourceChoice').select_option('101');
+  with page.expect_response(lambda r:r.url==url+'render',timeout=15000) as response:page.locator('#addLayer').click()
+  ready(3);expected=placed(t);gate('native response and actual white canvas match independent antialiased outline',bytes(response.value.json()['rgba'])==expected and pix('frame')==expected and len(set(expected[3::4]))>8);gate('contextual font controls on selected text',page.locator('#textContext #textSize').is_visible() and page.locator('#removeText').is_disabled());page.locator('#take').click();expect(page.locator('#programStatus')).to_have_text(re.compile('Take 2.*Blood'));gate('take native outline Program exact',pix('program')==expected)
+  page.locator('#viewProject').click();saved=capsule()
+  with page.expect_download(timeout=10000) as d:page.locator('#saveProjectFile').click()
+  file=D/'sans-workspace.json';d.value.save_as(file);gate('actual v3 workspace download exact',json.loads(file.read_bytes())==saved);page.locator('#viewStudio').click();page.locator('#textSize').fill('20');page.locator('#textWeight').select_option('700');page.locator('#textAlign').select_option('2');page.locator('#textColor').fill('#f0c75b');changed=apply();t2=capsule()['texts'][0];gate('size weight alignment and color native exact without changing layer box',changed==placed(t2) and changed!=expected and capsule()['import']['project']['layers']==saved['import']['project']['layers']);gate('actual Program remains exact previous accepted white',pix('program')==expected);gate('canvas exact alpha for colored antialias',pix('frame')[3::4]==changed[3::4]);page.evaluate('window.scrollTo(0,0)');page.screenshot(path=D/'actual-outline-studio.png');page.locator('#textInput').fill('नमस्ते');page.locator('#applyText').click();expect(page.locator('#error')).to_have_text(re.compile('ASCII'));gate('unsupported Unicode UI fails without fallback',capsule()['texts'][0]==t2 and pix('program')==expected)
+  page.locator('#viewProject').click();bad=json.dumps(saved).replace('"weight": 400','"weight": 400, "weight": 700');page.locator('#project').fill(bad);page.locator('#renderProject').click();expect(page.locator('#error')).to_have_text(re.compile('Blood rejected'));gate('raw duplicate weight refuses and retains exact accepted states',pix('frame')[3::4]==changed[3::4] and pix('program')==expected and page.locator('#saveProjectFile').is_disabled());page.locator('#projectFile').set_input_files(str(file));ready(3);gate('actual v3 reopens byte-exact original accepted outline',pix('frame')==expected and capsule()==saved);page.locator('#viewStudio').click();expect(page.locator('#textTypeface')).to_have_value('sans');expect(page.locator('#textSize')).to_have_value('16');page.evaluate('window.scrollTo(0,0)');page.screenshot(path=D/'actual-outline-reopened.png');page.set_viewport_size({'width':390,'height':844});gate('mobile no horizontal overflow',page.evaluate('document.documentElement.scrollWidth<=innerWidth'));page.screenshot(path=D/'actual-outline-mobile.png',full_page=True);gate('actual local loopback and blob only, no script errors',not errors and all(r.startswith(url) or r.startswith('blob:http://127.0.0.1:') for r in requests));br.close()
+ (D/'workspace-sans-browser.json').write_text(json.dumps({'passed':len(checks),'checks':checks,'expected_native_sha256':hashlib.sha256(expected).hexdigest(),'changed_sha256':hashlib.sha256(changed).hexdigest(),'workspace_sha256':hashlib.sha256(file.read_bytes()).hexdigest(),'scope':'actual Blood outline RGBA and frozen native Program; ASCII only, no live/device'},indent=2));print(len(checks),'PASS')
+finally:
+ if p.poll() is None:p.terminate()
+ try:p.wait(timeout=10)
+ except subprocess.TimeoutExpired:p.kill();p.wait(timeout=5)

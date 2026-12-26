@@ -13,6 +13,7 @@ use tiny_http::{Header, Request, Response};
 pub struct Engine {
     pub exe: PathBuf,
     pub folder: PathBuf,
+    pub policy: Option<PathBuf>,
     working: [AtomicBool; 4],
     pub playback: crate::playback::Playback,
 }
@@ -21,6 +22,7 @@ impl Engine {
         Self {
             exe,
             folder,
+            policy: None,
             working: std::array::from_fn(|_| AtomicBool::new(false)),
             playback: Default::default(),
         }
@@ -83,7 +85,7 @@ impl Engine {
                 if v["confirm"] != true {
                     return Err("Confirm the new collection first.".into());
                 }
-                let preset = native::run(&self.exe, &self.folder, "preset", v)?;
+                let preset = native::run_with_policy(&self.exe, &self.folder, "preset", v, self.policy.as_deref())?;
                 let file = preset["path"]
                     .as_str()
                     .ok_or("Could not create a new collection.")?;
@@ -107,7 +109,7 @@ impl Engine {
             }
             "finish_take" | "devices" | "windows" | "doctor" | "check" | "preset" | "status"
             | "validate" => {
-                let result = native::run(&self.exe, &self.folder, act, v)?;
+                let result = native::run_with_policy(&self.exe, &self.folder, act, v, self.policy.as_deref())?;
                 if act == "check" {
                     self.playback.update(&self.folder, &result)
                 }

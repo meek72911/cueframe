@@ -1,0 +1,63 @@
+namespace cueframe_agent
+// Bounded named collection capsule metadata and exact typed project admission.
+// This command has no persistent state, filesystem/device/network capability.
+// Actual member pixels require the existing complete workspace renderer.
+fn collection_name_ok(s:str)->bool{
+    if s.len()==0||s.len()>48||s.byte(0)==32||s.byte(s.len()-1)==32{return false}
+    let alnum=false
+    for i in 0..s.len(){
+        let b=s.byte(i);let good=(b>=65&&b<=90)||(b>=97&&b<=122)||(b>=48&&b<=57)
+        if good{alnum=true}
+        if !good&&b!=32&&b!=45&&b!=95&&b!=46{return false}
+    };alnum
+}
+fn collection_fold(b:u8)->u8{if b>=65&&b<=90{(b.to_u64()+32).to_u8()}else{b}}
+fn collection_same_name(a:str,b:str)->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if collection_fold(a.byte(i))!=collection_fold(b.byte(i)){return false}};true
+}
+fn collection_project_admit(raw:str)->bool fails{std.json.Bad}{
+    if raw.len()==0||raw.len()>393216{fail bad_input()}
+    let _=std.json.decode_value_bytes(raw,32)?
+    let c=std.json.Cursor.new(raw)
+    // Distinguish legacy project from workspace without treating malformed
+    // extra fields as a harmless fallback.
+    let wrapped=fields_match(c,["workspace_version","import","assets"])?||fields_match(c,["workspace_version","import","assets","texts"])?||fields_match(c,["workspace_version","import","assets","text_mode","texts"])?
+    let store=cueframe_core.new_scene_store()
+    if wrapped{
+        let v=c.field("workspace_version")?.as_u64()?
+        if v==1{if raw.len()>40960||!fields_match(c,["workspace_version","import","assets"])?{fail bad_input()}}
+        else if v==2||v==3{if raw.len()>40960||!fields_match(c,["workspace_version","import","assets","texts"])?{fail bad_input()}}
+        else if v==4{if !fields_match(c,["workspace_version","import","assets","text_mode","texts"])?{fail bad_input()}}
+        else{fail bad_input()}
+        let _=project_import(mut store,c.field("import")?)?
+    }else{
+        if raw.len()>16384{fail bad_input()}
+        let req="{\"expected_revision\":0,\"project\":$raw}"
+        let _=project_import(mut store,std.json.Cursor.new(req))?
+    }
+    cueframe_core.revision(store)==1&&cueframe_core.preview_scene(store)>0&&cueframe_core.program_scene(store)==0
+}
+pub fn collection_validate(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["collection_version","entries"])?||c.field("collection_version")?.as_u64()?!=1{fail bad_input()}
+    let rows=c.field("entries")?;let ids:Vec<u64>=[];let names:Vec<str>=[];let bytes:u64=0
+    while rows.next_elem()? is .Some(row){
+        if ids.len()>=4||!fields_match(row,["id","name","workspace_raw"])?{fail bad_input()}
+        let id=row.field("id")?.as_u64()?;let name=row.field("name")?.as_str()?;let raw=row.field("workspace_raw")?.as_str()?
+        if id==0||id>1_000_000_000||ids.contains(id)||!collection_name_ok(name){fail bad_input()}
+        for prior in names{if collection_same_name(prior,name){fail bad_input()}}
+        if !collection_project_admit(raw)?{fail bad_input()};bytes+=raw.len();if bytes>1_048_576{fail bad_input()}
+        ids.push(id);names.push(name)
+    }
+    let count=ids.len()
+    "{\"ok\":true,\"scope\":\"collection_project_metadata_only\",\"entries\":$count,\"raw_workspace_bytes\":$bytes,\"all_projects_admitted\":true,\"render_validated\":false,\"external_effects\":false}"
+}
+pub fn collection_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for b in chunk.view_of(){if input.len()>=1_048_576{return 2};input.push_byte(b)};chunk.clear()}
+    try{let body=input.to_str()?;let _=std.json.decode_value_bytes(body,32)?;let result=collection_validate(std.json.Cursor.new(body))?;std.sys.Stdio.write_out("$result\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}
+
+pub fn collection_tool_json()->str{
+    "{\"name\":\"local_collection_validate\",\"description\":\"Validate a small bounded named collection capsule and native project metadata only. Member pixel rendering and persistent host list not modified. MCP line limit16KiB; larger local file validation uses validate-collection-stdin.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"collection_version\",\"entries\"],\"properties\":{\"collection_version\":{\"const\":1},\"entries\":{\"type\":\"array\",\"maxItems\":4,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"name\",\"workspace_raw\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000000},\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":48},\"workspace_raw\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":393216}}}}}},\"annotations\":{\"readOnlyHint\":true,\"openWorldHint\":false}}"
+}

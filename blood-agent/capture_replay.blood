@@ -1,0 +1,61 @@
+namespace cueframe_agent
+
+// Offline typed replay of a host-provided capture lease event trace. This has
+// no capture side effects or permission grant and is not a live MCP tool.
+fn capture_u32(c:std.json.Cursor)->u32 fails{std.json.Bad}{
+    let n=c.as_u64()?
+    if n>std.u32.MAX.to_u64(){fail bad_input()}
+    n.to_u32()
+}
+fn capture_kind(s:str)->cueframe_core.CaptureKind fails{std.json.Bad}{
+    match s{"window"=>.Window,"monitor"=>.Monitor,"camera"=>.Camera,_=>fail bad_input()}
+}
+fn capture_format(s:str)->cueframe_core.CaptureFormat fails{std.json.Bad}{
+    match s{"bgra8"=>.Bgra8,"rgba8"=>.Rgba8,"nv12"=>.Nv12,_=>fail bad_input()}
+}
+fn capture_storage(s:str)->cueframe_core.CaptureStorage fails{std.json.Bad}{
+    match s{"cpu"=>.Cpu,"gpu"=>.Gpu,_=>fail bad_input()}
+}
+fn capture_event(mut q:cueframe_core.CaptureQueue,c:std.json.Cursor)->str fails{std.json.Bad}{
+    let op=c.field("op")?.as_str()?
+    if op=="open"{
+        if !fields_match(c,["op","source_id","kind","width","height","format","storage","consented"])?{fail bad_input()}
+        let spec=cueframe_core.CaptureSpec{source_id:c.field("source_id")?.as_u64()?,kind:capture_kind(c.field("kind")?.as_str()?)?,width:capture_u32(c.field("width")?)?,height:capture_u32(c.field("height")?)?,format:capture_format(c.field("format")?.as_str()?)?,storage:capture_storage(c.field("storage")?.as_str()?)?}
+        match cueframe_core.capture_open(mut q,spec,c.field("consented")?.as_bool()?){
+            .Opened(e)=>"{\"code\":\"opened\",\"epoch\":$e}",.ConsentRequired=>"{\"code\":\"consent_required\"}",.Busy=>"{\"code\":\"busy\"}",.Invalid=>"{\"code\":\"invalid\"}",.Exhausted=>"{\"code\":\"exhausted\"}",
+        }
+    }else if op=="submit"{
+        if !fields_match(c,["op","epoch","source_id","lease","pts_ns","width","height","stride","byte_len","format","storage"])?{fail bad_input()}
+        let f=cueframe_core.CaptureFrame{epoch:c.field("epoch")?.as_u64()?,source_id:c.field("source_id")?.as_u64()?,lease:c.field("lease")?.as_u64()?,pts_ns:c.field("pts_ns")?.as_u64()?,width:capture_u32(c.field("width")?)?,height:capture_u32(c.field("height")?)?,stride:capture_u32(c.field("stride")?)?,byte_len:capture_u32(c.field("byte_len")?)?,format:capture_format(c.field("format")?.as_str()?)?,storage:capture_storage(c.field("storage")?.as_str()?)?}
+        match cueframe_core.capture_submit(mut q,f){
+            .Queued=>"{\"code\":\"queued\"}",.Replaced(id)=>"{\"code\":\"replaced\",\"retired\":$id}",.Refused=>"{\"code\":\"refused_caller_owned\"}",.DuplicateOwned=>"{\"code\":\"duplicate_owned\"}",
+        }
+    }else if op=="claim"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        match cueframe_core.capture_claim(mut q){
+            .Frame(f)=>{let id=f.lease;let e=f.epoch;let pts=f.pts_ns;"{\"code\":\"frame\",\"lease\":$id,\"epoch\":$e,\"pts_ns\":$pts}"},.Empty=>"{\"code\":\"empty\"}",.Busy=>"{\"code\":\"busy\"}",
+        }
+    }else if op=="complete"{
+        if !fields_match(c,["op","epoch","lease"])?{fail bad_input()}
+        match cueframe_core.capture_complete(mut q,c.field("epoch")?.as_u64()?,c.field("lease")?.as_u64()?){
+            .Released(r)=>{let id=r.lease;let publish=bool_json(r.may_publish);"{\"code\":\"released\",\"lease\":$id,\"may_publish\":$publish}"},.NotOwned=>"{\"code\":\"not_owned\"}",
+        }
+    }else if op=="stop"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        let r=cueframe_core.capture_stop(mut q);let draining=bool_json(r.draining);let retired=if r.retired is .Some(id){"$id"}else{"null"}
+        "{\"code\":\"stopped\",\"retired\":$retired,\"draining\":$draining}"
+    }else{fail bad_input()}
+}
+pub fn capture_trace(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["events"])?{fail bad_input()}
+    let events=c.field("events")?;let q=cueframe_core.new_capture_queue();let out="[";let n:u64=0
+    while events.next_elem()? is .Some(e){if n>=128{fail bad_input()};if n>0{out.push(",")};out.push(capture_event(mut q,e)?);n+=1}
+    if n==0{fail bad_input()}
+    out.push("]");let s=cueframe_core.capture_stats(q);let a=s.accepted;let d=s.dropped_pending;let r=s.refused;let f=s.completed;let e=cueframe_core.capture_epoch(q);let phase=match cueframe_core.capture_phase(q){.Idle=>"idle",.Active=>"active",.Draining=>"draining"}
+    "{\"simulation\":true,\"external_effects\":false,\"outcomes\":$out,\"epoch\":$e,\"phase\":\"$phase\",\"accepted\":$a,\"dropped_pending\":$d,\"refused\":$r,\"completed\":$f}"
+}
+pub fn capture_trace_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for byte in chunk.view_of(){if input.len()>=16384{return 2};input.push_byte(byte)};chunk.clear()}
+    try{let text=input.to_str()?;let _=std.json.decode_value_bytes(text,32)?;let out=capture_trace(std.json.Cursor.new(text))?;std.sys.Stdio.write_out("$out\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}

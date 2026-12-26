@@ -8,7 +8,7 @@ mod owned;
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{mpsc, Mutex},
@@ -548,7 +548,62 @@ fn diagnostic(v: &Value, doctor: bool) -> Reply {
     Ok(result)
 }
 
-// Saved summaries link to the files; they do not assert the media decodes.
+// Read only top-level ISO-BMFF headers, never the video payload. This detects
+// interrupted/truncated containers without spawning an encoder, allocating an
+// entire file, or claiming successful codec decode. Isocast v0.0.11 writes MP4.
+const BOX_LIMIT: usize = 4096;
+fn mp4_header_check(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else { return false; };
+    // Follow the already-canonical, contained path used by summarize.
+    let Ok(meta) = file.metadata() else { return false; };
+    if !meta.is_file() || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+        return false;
+    }
+    let end = meta.len();
+    let mut position = 0u64;
+    let (mut ftyp, mut moov, mut mdat) = (false, false, false);
+    for _ in 0..BOX_LIMIT {
+        if position == end {
+            return ftyp && moov && mdat;
+        }
+        if end - position < 8 || file.seek(SeekFrom::Start(position)).is_err() {
+            return false;
+        }
+        let mut header = [0u8; 8];
+        if file.read_exact(&mut header).is_err() {
+            return false;
+        }
+        let short = u32::from_be_bytes(header[..4].try_into().unwrap()) as u64;
+        let mut header_len = 8u64;
+        let size = if short == 1 {
+            let mut extended = [0u8; 8];
+            if end - position < 16 || file.read_exact(&mut extended).is_err() {
+                return false;
+            }
+            header_len = 16;
+            u64::from_be_bytes(extended)
+        } else if short == 0 {
+            end - position // this last box extends through EOF
+        } else {
+            short
+        };
+        if size < header_len || size > end - position {
+            return false;
+        }
+        let payload = size - header_len;
+        match &header[4..] {
+            b"ftyp" if payload >= 8 => ftyp = true,
+            b"moov" if payload >= 8 => moov = true,
+            b"mdat" if payload > 0 => mdat = true,
+            _ => (),
+        }
+        position += size;
+    }
+    // A pathological box count is not a confirmed good container.
+    position == end && ftyp && moov && mdat
+}
+
+// Saved summaries link to the files; the bounded header check does not assert the media decodes.
 // Dropped frame counts are per encoded output, not gameplay or network FPS.
 fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) -> Reply {
     let bad = "Incomplete Isocast report. Check the recordings folder.";
@@ -567,6 +622,10 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
     let mut dropouts = 0u64;
     let mut missing = false;
     let mut missing_audio = false;
+    let mut invalid_container = false;
+    let mut unexpected_output = false;
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut seen_sources = std::collections::HashSet::new();
     let mut stopped = 0usize;
     let mut short = false;
     let record = &plan["recording"];
@@ -599,6 +658,12 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
             .iter()
             .any(|k| !f[*k].is_u64())
             || !f["audio"].is_array();
+        let headers_ok = exists && mp4_header_check(&path);
+        invalid_container |= exists && !headers_ok;
+        let source = f["source"].as_str().unwrap_or_default();
+        let expected_output = expected.contains(&source);
+        unexpected_output |= !expected_output || !seen_sources.insert(source)
+            || !seen_paths.insert(path.clone());
         let frames = f["frames"].as_u64().unwrap_or_default();
         let dropped = f["dropped_frames"].as_u64().unwrap_or_default();
         let audio_dropouts = f["audio_dropouts"].as_u64().unwrap_or_default();
@@ -618,7 +683,7 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
         drops = drops.saturating_add(dropped);
         dropouts = dropouts.saturating_add(audio_dropouts);
         files.push(
-            json!({"path":path,"exists":exists,"source":label(&f["source"]),"frames":frames,
+            json!({"path":path,"exists":exists,"mp4_headers_ok":headers_ok,"source":label(&f["source"]),"frames":frames,
             "dropped_frames":dropped,"audio_dropouts":audio_dropouts,"audio_tracks":audio_tracks}),
         );
     }
@@ -633,6 +698,12 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
     }
     if missing || !expected.is_empty() {
         tips.push("Missing or empty recording. Check free space and reconnect the source.")
+    }
+    if invalid_container {
+        tips.push("One or more files have incomplete or unrecognized MP4 headers. Keep them for recovery; do not assume they are playable.");
+    }
+    if unexpected_output {
+        tips.push("The output list contains an unexpected or duplicate source/file. Review each recording before using it.");
     }
     if short || duration + 0.5 < seconds as f64 {
         tips.push("The recording ended early. Check free disk space and device access.")
@@ -686,15 +757,99 @@ fn summarize(v: &Value, root: &Path, success: bool, seconds: u64, plan: &Value) 
     Ok(
         json!({"folder":folder,"report_path":saved.then_some(report_path),"files":files,
         "duration_seconds":duration,"dropped_frames":drops,"audio_dropouts":dropouts,
-        "audio_stops":stopped,"metrics_incomplete":incomplete,
+        "audio_stops":stopped,"metrics_incomplete":incomplete,"unexpected_output":unexpected_output,
         "errors":errors,"warnings":warnings,"tips":tips,"ok":ok}),
     )
+}
+
+// Policy binary is supplied by the local launcher, never by HTTP input.
+// No shell, device names, URLs, paths or credentials enter the Blood process.
+fn policy_call(exe: &Path, op: &str, data: &Value) -> Reply {
+    let error = "Blood recording policy is unavailable or returned an invalid result.";
+    let mut command = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.arg(op).arg(data.to_string())
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+        .spawn().map_err(|_|error)?;
+    let out = child.stdout.take().ok_or(error)?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes=Vec::new();
+        if out.take(8193).read_to_end(&mut bytes).is_ok() && bytes.len() <= 8192 {
+            let _=tx.send(bytes);
+        }
+    });
+    let start=Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success()=>break,
+            Ok(None) if start.elapsed()<Duration::from_secs(5)=>thread::sleep(Duration::from_millis(5)),
+            _=>{let _=child.kill();let _=child.wait();return Err(error.into())}
+        }
+    }
+    let bytes=rx.recv_timeout(Duration::from_millis(500)).map_err(|_|error)?;
+    serde_json::from_slice(&bytes).map_err(|_|error.into())
+}
+
+fn policy_spec(plan: &Value, seconds: i64) -> Value {
+    let record=&plan["recording"];
+    let direct=record["program"]["enabled"] != true;
+    let delay=list(&plan["sources"]).iter().find(|s|s["id"]=="voice")
+        .and_then(|s|s["audio"]["offset_ms"].as_i64()).unwrap_or(0);
+    json!({"height":plan["canvas"]["height"],"fps":plan["canvas"]["fps"],"seconds":seconds,
+        "direct":direct,"facecam":list(&plan["sources"]).iter().any(|s|s["id"]=="facecam"),
+        "separate":!direct && record["iso"]["enabled"]==true,
+        "audio_inputs":list(&record["program"]["audio"]).len(),"mic_delay_ms":delay})
+}
+
+fn validate_policy(exe: &Path,spec:&Value)->Reply {
+    let started=Instant::now();
+    let result=policy_call(exe,"validate-recording",spec)?;
+    if result["accepted"]!=true || result["dry_run"]!=true || result["height"]!=spec["height"] ||
+       result["fps"]!=spec["fps"] || result["seconds"]!=spec["seconds"] ||
+       result["width"].as_u64()!=spec["height"].as_u64().map(|x|x*16/9) ||
+       !matches!(result["expected_outputs"].as_u64(),Some(1..=3)) {
+        return Err("Blood recording policy rejected this recording profile.".into());
+    }
+    Ok(json!({"schema_version":1,"preflight":true,"expected_outputs":result["expected_outputs"],"preflight_ms":started.elapsed().as_millis() as u64}))
+}
+
+fn finish_policy(exe:&Path, spec:&Value, result:&mut Value, mut proof:Value, host_success:bool, early:bool) {
+    let files=list(&result["files"]);
+    let need_audio=spec["audio_inputs"].as_u64().unwrap_or(0)>0;
+    let duration=result["duration_seconds"].as_f64().unwrap_or(0.);
+    let payload=json!({"spec":spec,"host_success":host_success,"stopped_by_user":early,"receipt":{
+       "unique_outputs":files.len(),"headers_ok":files.iter().all(|f| f["mp4_headers_ok"]==true),
+       "frames_ok":files.iter().all(|f|f["frames"].as_u64().is_some_and(|n|n>0)),
+       "audio_ok":!need_audio || files.iter().all(|f|f["audio_tracks"].as_u64().is_some_and(|n|n>0)),
+       "duration_ms":(duration*1000.).round().clamp(0.,400000.) as u64,
+       "dropped_frames":result["dropped_frames"],"duplicates":result["unexpected_output"],
+       "complete_metrics":result["metrics_incomplete"]==false && result["ok"]==true
+    }});
+    let started=Instant::now();
+    match policy_call(exe,"check-receipt",&payload) {
+        Ok(verdict) if verdict["accepted"].is_boolean() && matches!(verdict["phase"].as_str(),Some("complete"|"needs_review"|"failed")) => {
+            proof["receipt_phase"]=verdict["phase"].clone();
+            proof["receipt_accepted"]=verdict["accepted"].clone();
+            if verdict["phase"]!="complete" || verdict["accepted"]!=true {result["ok"]=json!(false);}
+        },
+        _=>{proof["receipt_phase"]=json!("unavailable");proof["receipt_accepted"]=json!(false);result["ok"]=json!(false);}
+    }
+    proof["receipt_ms"]=json!(started.elapsed().as_millis() as u64);
+    if proof["receipt_accepted"]!=true {
+        if let Some(t)=result["tips"].as_array_mut(){t.push(json!("Blood receipt needs review. Keep the recording files."));}
+    }
+    result["blood_policy"]=proof;
 }
 
 /// The executable and folder are trusted launcher settings, never HTTP inputs.
 /// 'doctor' and 'status' inspect the regular local daemon. A private capture
 /// runs independently, so these GPU details cannot be attributed to its files.
-pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
+pub fn run_with_policy(exe: &Path, folder: &Path, action: &str, options: &Value, policy: Option<&Path>) -> Reply {
     #[cfg(windows)]
     if action == "finish_take" {
         return owned::end(selector(options, "request_id")?);
@@ -732,16 +887,18 @@ pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
                 return Err("Choose 1 to 300 seconds.".into());
             }
             let mut plan = setup(options)?;
+            if action == "preset" {
+                plan["recording"]["program"]["enabled"] = json!(true);
+                plan["recording"]["iso"]["enabled"] = json!(flag(options, "iso")?);
+            }
+            let spec = policy_spec(&plan,seconds);
+            let proof = policy.map(|p|validate_policy(p,&spec)).transpose()?;
             fs::create_dir_all(folder).map_err(|_| "Cannot create the recordings folder.")?;
             let root =
                 fs::canonicalize(folder).map_err(|_| "Cannot find the recordings folder.")?;
             plan["recording"]["folder"] = json!(root);
             if action != "validate" {
                 verify_inputs(exe, options, &mut plan)?;
-            }
-            if action == "preset" {
-                plan["recording"]["program"]["enabled"] = json!(true);
-                plan["recording"]["iso"]["enabled"] = json!(flag(options, "iso")?);
             }
             let temp = save_setup(&root, &plan)?;
             if action != "check" {
@@ -782,6 +939,7 @@ pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
                 let mut result = summarize(&report, &root, success, expected, &plan)?;
                 result["stopped_by_user"] = json!(early);
                 result["recording_gpu"] = route;
+                if let (Some(p),Some(proof))=(policy,proof){finish_policy(p,&spec,&mut result,proof,success,early);}
                 Ok(result)
             }
             #[cfg(not(windows))]
@@ -793,9 +951,21 @@ pub fn run(exe: &Path, folder: &Path, action: &str, options: &Value) -> Reply {
                     .arg("--folder")
                     .arg(&root);
                 let (report, success) = invoke(cmd, seconds as u64 + 90)?;
-                summarize(&report, &root, success, seconds as u64, &plan)
+                let mut result=summarize(&report, &root, success, seconds as u64, &plan)?;
+                if let (Some(p),Some(proof))=(policy,proof){finish_policy(p,&spec,&mut result,proof,success,false);}
+                Ok(result)
             }
         }
         _ => Err("Unknown native action.".into()),
     }
+}
+
+
+// The integration tests import this module directly; keep the original
+// baseline entrypoint available in test builds (production uses the explicit
+// optional-policy entrypoint, with None for the original path).
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn run(exe:&Path,folder:&Path,action:&str,options:&Value)->Reply{
+    run_with_policy(exe,folder,action,options,None)
 }

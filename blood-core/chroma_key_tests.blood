@@ -1,0 +1,20 @@
+namespace cueframe_core
+test "key green matte edge alpha and spill deterministic"{
+    let src:Vec<u8>=[20,200,20,255,60,120,60,255,20,40,60,255,20,200,20,0,60,120,60,128]
+    let dst=Vec.filled<u8>(src.len(),77)
+    let key=ChromaKey{channel:.Green,threshold:40,softness:40,spill_permille:1000}
+    assert chroma_key_rgba8(src,mut dst,key)
+    let expected:Vec<u8>=[0,0,0,0,60,90,60,128,20,40,60,255,0,0,0,0,60,90,60,64]
+    for i in 0..dst.len(){assert dst[i]==expected[i]}
+}
+test "key blue preserves nonmatching green and invalid setup leaves all bytes untouched"{
+    let src:Vec<u8>=[20,20,200,255,20,200,20,255]
+    let dst=Vec.filled<u8>(src.len(),77)
+    let invalid=ChromaKey{channel:.Blue,threshold:254,softness:2,spill_permille:0}
+    assert !chroma_key_rgba8(src,mut dst,invalid)
+    for v in dst{assert v==77}
+    let valid=ChromaKey{channel:.Blue,threshold:40,softness:40,spill_permille:0}
+    assert chroma_key_rgba8(src,mut dst,valid)
+    let expected:Vec<u8>=[0,0,0,0,20,200,20,255]
+    for i in 0..dst.len(){assert dst[i]==expected[i]}
+}

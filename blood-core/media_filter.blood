@@ -1,0 +1,41 @@
+namespace cueframe_core
+// Opt-in media-only native bilinear sampling in premultiplied alpha, Q16
+// sample center and clamped edges. Legacy closest-pixel composition unchanged.
+@derive(Copy)
+struct MediaAxis {lo:u64,hi:u64,frac:u64}
+@derive(Copy)
+struct MediaPixel {r:u8,g:u8,b:u8,a:u8}
+fn media_axis(index:u64,src:u64,dst:u64)->MediaAxis{
+    let scaled=(((index*2+1)*src*65536)/(dst*2)).to_i64()-32768
+    let coord=std.num.min<i64>(((src-1)*65536).to_i64(),std.num.max<i64>(0,scaled)).to_u64()
+    let lo=coord/65536;MediaAxis{lo:lo,hi:std.num.min<u64>(src-1,lo+1),frac:coord%65536}
+}
+fn rgba_channel(p:MediaPixel,c:u64)->u8{if c==0{p.r}else if c==1{p.g}else{p.b}}
+fn bilinear_media_pixel(src:[u8],size:SurfaceSize,ax:MediaAxis,ay:MediaAxis)->MediaPixel{
+    let i00=(ay.lo*size.width+ax.lo)*4;let i10=(ay.lo*size.width+ax.hi)*4;let i01=(ay.hi*size.width+ax.lo)*4;let i11=(ay.hi*size.width+ax.hi)*4
+    let wx=65536-ax.frac;let wy=65536-ay.frac
+    let a00=src[i00+3].to_u64()*wx*wy;let a10=src[i10+3].to_u64()*ax.frac*wy;let a01=src[i01+3].to_u64()*wx*ay.frac;let a11=src[i11+3].to_u64()*ax.frac*ay.frac
+    let den=a00+a10+a01+a11;let alpha=(den+2147483648)/4294967296
+    if alpha==0{return MediaPixel{r:0,g:0,b:0,a:0}}
+    let r=((src[i00].to_u64()*a00+src[i10].to_u64()*a10+src[i01].to_u64()*a01+src[i11].to_u64()*a11+den/2)/den).to_u8()
+    let g=((src[i00+1].to_u64()*a00+src[i10+1].to_u64()*a10+src[i01+1].to_u64()*a01+src[i11+1].to_u64()*a11+den/2)/den).to_u8()
+    let b=((src[i00+2].to_u64()*a00+src[i10+2].to_u64()*a10+src[i01+2].to_u64()*a01+src[i11+2].to_u64()*a11+den/2)/den).to_u8()
+    MediaPixel{r:r,g:g,b:b,a:alpha.to_u8()}
+}
+pub fn compose_media_linear_rgba8(src:[u8],size:SurfaceSize,mut target:[u8],canvas:SurfaceSize,rect:Rect,visible:bool,resolution:u64)->CompositeResult{
+    if (resolution!=1&&resolution!=5)||canvas.width!=128*resolution||canvas.height!=72*resolution||size.width>320||size.height>320||size.width*size.height>57600||!valid_surface(size,src.len())||!valid_surface(canvas,target.len())||!valid_rect(rect){return .Invalid}
+    let stats=CompositeStats{touched:0,skipped_transparent:0};if !visible||rect.opacity_permille==0{return .Composited(stats)}
+    let factor=resolution.to_i64();let x0=rect.x.to_i64()*factor;let y0=rect.y.to_i64()*factor;let dw=rect.width.to_u64()*resolution;let dh=rect.height.to_u64()*resolution
+    let left=std.num.max<i64>(0,x0+rect.crop_left.to_i64()*factor);let top=std.num.max<i64>(0,y0+rect.crop_top.to_i64()*factor)
+    let right=std.num.min<i64>(canvas.width.to_i64(),x0+(rect.width.to_i64()-rect.crop_right.to_i64())*factor);let bottom=std.num.min<i64>(canvas.height.to_i64(),y0+(rect.height.to_i64()-rect.crop_bottom.to_i64())*factor)
+    if left>=right||top>=bottom{return .Composited(stats)}
+    // One bounded axis table for visible target columns; no per-pixel allocation.
+    let xs:Vec<MediaAxis>=[];for x in left..right{xs.push(media_axis((x-x0).to_u64(),size.width,dw))}
+    for y in top..bottom{let ay=media_axis((y-y0).to_u64(),size.height,dh);for x in left..right{
+        let px=bilinear_media_pixel(src,size,xs[(x-left).to_u64()],ay);let di=(y.to_u64()*canvas.width+x.to_u64())*4;let sa=(px.a.to_u64()*rect.opacity_permille.to_u64()+500)/1000
+        if sa==0{stats.skipped_transparent+=1;continue};let da=target[di+3].to_u64()
+        if sa==255||da==0{target[di]=px.r;target[di+1]=px.g;target[di+2]=px.b;target[di+3]=sa.to_u8()}
+        else if da==255{for c in 0..3{target[di+c]=((rgba_channel(px,c).to_u64()*sa+target[di+c].to_u64()*(255-sa)+127)/255).to_u8()}}
+        else{let den=sa*255+da*(255-sa);for c in 0..3{target[di+c]=blend_color(rgba_channel(px,c).to_u64(),target[di+c].to_u64(),sa,da,den)};target[di+3]=((den+127)/255).to_u8()};stats.touched+=1
+    }};.Composited(stats)
+}

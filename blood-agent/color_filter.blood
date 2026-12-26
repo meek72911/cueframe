@@ -1,0 +1,11 @@
+namespace cueframe_agent
+// Exact bounded 128×72 source fixture grade, no external media source.
+pub fn color_grade_binary(sat:u64,con:u64,lift:u64)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    if sat>2000||con>2000||lift>2000{return 2}
+    let size:u64=128*72*4;let input:Vec<u8>=[];let chunk=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for b in chunk.view_of(){if input.len()>=size{return 2};input.push(b)};chunk.clear()}
+    if input.len()!=size{return 2}
+    let out=Vec.filled<u8>(size,0)
+    if !cueframe_core.color_grade_rgba8(input,mut out,cueframe_core.ColorGrade{saturation:sat.to_u32(),contrast:con.to_u32(),lift:lift.to_u32()}){return 2}
+    std.sys.Stdio.write_out_no_sigpipe(out)?;0
+}

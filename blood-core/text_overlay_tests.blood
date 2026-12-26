@@ -1,0 +1,18 @@
+namespace cueframe_core
+test "text A one exact original glyph and transparent pixels"{
+    let codes:Vec<u8>=[65];let color:Vec<u8>=[210,180,30,123];let out=Vec.filled<u8>(5*7*4,99)
+    let before=std.perf.heap_allocs();assert text_overlay_rgba8(codes,1,color,mut out);assert std.perf.heap_allocs()==before
+    for y in 0..7{for x in 0..5{
+        let active=if y==0{x>0&&x<4}else if y==3{true}else{x==0||x==4}
+        let at=(y*5+x)*4;for c in 0..4{assert out[at+c]==if active{color[c]}else{0}}
+    }}
+}
+test "text scale 2 nearest pixel replication and interglyph space"{
+    let codes:Vec<u8>=[65,49];let c:Vec<u8>=[252,251,240,255];let a=Vec.filled<u8>(11*7*4,0);let b=Vec.filled<u8>(22*14*4,0)
+    assert text_overlay_rgba8(codes,1,c,mut a)&&text_overlay_rgba8(codes,2,c,mut b)
+    for y in 0..14{for x in 0..22{for k in 0..4{assert b[(y*22+x)*4+k]==a[((y/2)*11+x/2)*4+k]}}}
+}
+test "invalid text refusal is atomic"{
+    let c:Vec<u8>=[1,2,3,255];let out=Vec.filled<u8>(140,99);let bad:Vec<u8>=[0];assert !text_overlay_rgba8(bad,1,c,mut out);for v in out{assert v==99}
+    let blank:Vec<u8>=[32];assert !text_overlay_rgba8(blank,1,c,mut out);for v in out{assert v==99}
+}

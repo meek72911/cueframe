@@ -1,0 +1,57 @@
+namespace cueframe_agent
+
+fn resample_packet(mut clock:cueframe_core.AudioClock,c:std.json.Cursor)->str fails{std.json.Bad}{
+    let first=clock.output_frames
+    let output:Vec<i16>=[]
+    if pcm_fields(c,["finish"])?{
+        if !c.field("finish")?.as_bool()?{fail bad_pcm()}
+        let .Some(n)=cueframe_core.resample_tail_required(clock)else{fail bad_pcm()}
+        output=Vec.filled<i16>(n*2,0)
+        if !cueframe_core.finish_resampling(mut clock,mut output){fail bad_pcm()}
+    }else if pcm_fields(c,["samples"])?{
+        let input=samples(c.field("samples")?)?
+        let .Some(n)=cueframe_core.resample_required(clock,input.len()/2)else{fail bad_pcm()}
+        output=Vec.filled<i16>(n*2,0)
+        if !cueframe_core.resample_stereo(mut clock,input,mut output){fail bad_pcm()}
+    }else{fail bad_pcm()}
+    let .Some(first_ns)=cueframe_core.audio_pts_ns(first)else{fail bad_pcm()}
+    let .Some(next_ns)=cueframe_core.audio_pts_ns(clock.output_frames)else{fail bad_pcm()}
+    let encoded="["
+    for i in 0..output.len(){
+        if i>0{encoded.push(",")}
+        let v=output[i].to_i64()
+        encoded.push("$v")
+    }
+    encoded.push("]")
+    let frames=output.len()/2
+    let input_count=clock.input_frames
+    let output_count=clock.output_frames
+    let ended=clock.ended
+    "{\"ok\":true,\"scope\":\"offline_rational_pcm16_clock\",\"samples\":$encoded,\"frames\":$frames,\"input_frames\":$input_count,\"output_frames\":$output_count,\"first_pts_ns\":$first_ns,\"next_pts_ns\":$next_ns,\"ended\":$ended}"
+}
+pub fn resample_stream(rate:u64)->u8 needs {std.sys.Stdio} fails{std.sys.IoError}{
+    let .Some(clock)=cueframe_core.new_audio_clock(rate)else{return 2}
+    let chunk=std.bytes.Bytes.with_capacity(4096)
+    let line=std.bytes.Bytes.with_capacity(4096)
+    let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let body=line.to_str()?
+                        let _=std.json.decode_value_bytes(body,16)?
+                        resample_packet(mut clock,std.json.Cursor.new(body))?
+                    }catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}
+                }
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear()
+                overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+    // EOF is not implicit tail: only explicit finish makes a complete stream.
+    if clock.ended{0}else{2}
+}

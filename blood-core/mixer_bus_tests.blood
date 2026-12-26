@@ -1,0 +1,43 @@
+namespace cueframe_core
+fn bus_unity()->BusChannel{BusChannel{gain_q15:32768,balance_q15:0,muted:false,solo:false}}
+fn master_unity()->BusMaster{BusMaster{gain_q15:32768,muted:false}}
+test "four channel bus cancellation before clipping and stereo peak accounting"{
+    let input:Vec<i16>=[30000,-30000,30000,-30000,-30000,30000,-30000,30000]
+    let config:Vec<BusChannel>=[bus_unity(),bus_unity(),bus_unity(),bus_unity()]
+    let output:Vec<i16>=[99,99]
+    let peaks=Vec.filled<u32>(8,42)
+    let .Some(s)=mix_four_stereo_pcm16(input,config,master_unity(),mut output,mut peaks)else{assert false}
+    assert output[0]==0&&output[1]==0&&s.clipped_samples==0
+    for peak in peaks{assert peak==30000}
+}
+test "solo mute precedence balance master and clipping"{
+    let input:Vec<i16>=[20000,-20000,30000,30000,20000,20000,1000,-1000]
+    let config:Vec<BusChannel>=[BusChannel{gain_q15:65536,balance_q15:32768,muted:false,solo:true},BusChannel{gain_q15:32768,balance_q15:0,muted:true,solo:true},bus_unity(),BusChannel{gain_q15:32768,balance_q15:-16384,muted:false,solo:true}]
+    let output:Vec<i16>=[99,99]
+    let peaks=Vec.filled<u32>(8,42)
+    let .Some(s)=mix_four_stereo_pcm16(input,config,master_unity(),mut output,mut peaks)else{assert false}
+    assert output[0]==1000&&output[1]== -32768&&s.clipped_samples==1
+    assert peaks[0]==0&&peaks[1]==40000&&peaks[2]==0&&peaks[4]==0&&peaks[6]==1000&&peaks[7]==500
+    let .Some(t)=mix_four_stereo_pcm16(input,config,BusMaster{gain_q15:32768,muted:true},mut output,mut peaks)else{assert false}
+    assert output[0]==0&&output[1]==0&&t.clipped_samples==0&&peaks[1]==40000
+}
+test "invalid configuration leaves buffers unchanged"{
+    let input:Vec<i16>=[1,2,3,4,5,6,7,8]
+    let config:Vec<BusChannel>=[bus_unity(),bus_unity(),bus_unity(),BusChannel{gain_q15:32768,balance_q15:32769,muted:false,solo:false}]
+    let output:Vec<i16>=[99,99]
+    let peaks=Vec.filled<u32>(8,42)
+    assert mix_four_stereo_pcm16(input,config,master_unity(),mut output,mut peaks) is .None
+    for v in output{assert v==99}
+    for v in peaks{assert v==42}
+}
+test "maximum four-source block is deterministic without per-frame allocations"{
+    let input=Vec.filled<i16>(32768,-4096)
+    let config:Vec<BusChannel>=[bus_unity(),bus_unity(),bus_unity(),bus_unity()]
+    let output=Vec.filled<i16>(8192,0)
+    let peaks=Vec.filled<u32>(8,0)
+    let before=std.perf.heap_allocs()
+    let .Some(s)=mix_four_stereo_pcm16(input,config,master_unity(),mut output,mut peaks)else{assert false}
+    assert std.perf.heap_allocs()==before
+    assert s.frames==4096&&s.peak_out_left==16384&&s.peak_out_right==16384&&s.clipped_samples==0
+    for v in output{assert v== -16384}
+}

@@ -1,0 +1,60 @@
+namespace cueframe_core
+
+test "confirmation and stale stream IDs refuse any destination activation" {
+    let a=new_destination(1,.Rtmps)
+    assert destination_start(mut a,1,false)==.ConfirmRequired
+    assert a.phase==.Idle
+    assert destination_start(mut a,1,true)==.Applied
+    assert destination_connected(mut a,2,1)==.Stale
+    assert destination_connected(mut a,1,1)==.Applied
+    assert destination_start(mut a,2,true)==.WrongPhase
+    assert destination_stop(mut a,1)==.Applied
+    assert destination_stopped(mut a,1,1)==.Applied
+    assert destination_start(mut a,1,true)==.Stale
+}
+
+test "two destinations have independent bounded admission and slow target loss" {
+    let fast=new_destination(1,.Rtmps)
+    let slow=new_destination(2,.Srt)
+    assert destination_start(mut fast,10,true)==.Applied
+    assert destination_start(mut slow,20,true)==.Applied
+    assert destination_connected(mut fast,10,1)==.Applied
+    assert destination_connected(mut slow,20,1)==.Applied
+    for _ in 0..120{
+        assert destination_enqueue(mut fast,10,1)==.Applied
+        assert destination_sent(mut fast,10,1)==.Applied
+        let _=destination_enqueue(mut slow,20,1)
+    }
+    assert fast.sent==120 && fast.queued==0 && fast.dropped==0
+    assert slow.queued==8&&slow.dropped==112&&slow.sent==0
+    assert destination_disconnect(mut slow,20,1,100)==.Applied
+    assert slow.queued==0 && slow.dropped==120 && slow.retry_after_ms==350
+    assert destination_retry(mut slow,20,1,349)==.WrongPhase
+    assert destination_retry(mut slow,20,1,350)==.Applied
+    assert destination_connected(mut slow,20,1)==.Stale
+    assert destination_connected(mut slow,20,2)==.Applied
+    assert destination_enqueue(mut slow,20,2)==.Applied
+    assert destination_sent(mut slow,20,1)==.Stale
+    assert slow.queued==1
+    assert destination_sent(mut slow,20,2)==.Applied
+    assert fast.sent==120 && slow.sent==1
+}
+
+test "bounded backoff retry exhausted, stop prevents spurious reconnect"{
+    let d=new_destination(4,.Rtmp)
+    assert destination_start(mut d,5,true)==.Applied
+    let times:Vec<u64>=[250,500,1000,2000,4000]
+    for delay in times{
+        assert destination_disconnect(mut d,5,d.generation,0)==.Applied
+        assert d.retry_after_ms==delay
+        assert destination_retry(mut d,5,d.generation,delay)==.Applied
+    }
+    assert destination_disconnect(mut d,5,d.generation,0)==.RetryLimit
+    assert d.phase==.Failed
+    assert destination_retry(mut d,5,d.generation,100000)==.WrongPhase
+    assert destination_stop(mut d,5)==.Applied
+    assert destination_stopped(mut d,5,d.generation)==.Applied
+    assert destination_connected(mut d,5,d.generation)==.WrongPhase
+    assert destination_start(mut d,6,true)==.Applied
+    assert d.attempt==0&&d.dropped==0
+}

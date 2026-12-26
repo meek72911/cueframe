@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
     base = Path(temp)
     cli = base/'isocast'
     fixture = (ROOT/'tests/desk.py').read_text()
-    fixture = fixture.replace('path.write_bytes(b"simulated data only")',
+    fixture = fixture.replace('path.write_bytes(header_fixture())',
                               "path.write_bytes((base/'pattern.mp4').read_bytes())")
     cli.write_text(fixture)
     cli.chmod(0o700)

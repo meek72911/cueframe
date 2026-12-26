@@ -1,0 +1,44 @@
+namespace cueframe_agent
+
+// Offline source selector transcript for agents and future native host tests.
+// No actual catalog enumeration, device prompt, permission or capture effects.
+fn selector_spec(c:std.json.Cursor)->cueframe_core.CaptureSpec fails{std.json.Bad}{
+    if !fields_match(c,["source_id","kind","width","height","format","storage"])?{fail bad_input()}
+    cueframe_core.CaptureSpec{source_id:c.field("source_id")?.as_u64()?,kind:capture_kind(c.field("kind")?.as_str()?)?,width:capture_u32(c.field("width")?)?,height:capture_u32(c.field("height")?)?,format:capture_format(c.field("format")?.as_str()?)?,storage:capture_storage(c.field("storage")?.as_str()?)?}
+}
+fn selector_event(mut s:cueframe_core.SourceSelector,c:std.json.Cursor)->str fails{std.json.Bad}{
+    let op=c.field("op")?.as_str()?
+    if op=="refresh"{
+        if !fields_match(c,["op","expected_revision","catalog"])?{fail bad_input()}
+        let revision=c.field("expected_revision")?.as_u64()?;let rows=c.field("catalog")?;let items:Vec<cueframe_core.CaptureSpec>=[]
+        while rows.next_elem()? is .Some(item){if items.len()>=128{fail bad_input()};items.push(selector_spec(item)?)}
+        match cueframe_core.selector_refresh(mut s,revision,items){.Applied=>"{\"code\":\"applied\"}",.Stale=>"{\"code\":\"stale\"}",.Invalid=>"{\"code\":\"invalid\"}",.Exhausted=>"{\"code\":\"exhausted\"}"}
+    }else if op=="propose"{
+        if !fields_match(c,["op","expected_revision","source_id"])?{fail bad_input()}
+        match cueframe_core.selector_propose(mut s,c.field("expected_revision")?.as_u64()?,c.field("source_id")?.as_u64()?){
+            .Proposed(p)=>{let ticket=p.ticket;let id=p.spec.source_id;let revision=p.catalog_revision;"{\"code\":\"proposed\",\"ticket\":$ticket,\"source_id\":$id,\"revision\":$revision}"},.Stale=>"{\"code\":\"stale\"}",.Missing=>"{\"code\":\"missing\"}",.Exhausted=>"{\"code\":\"exhausted\"}",
+        }
+    }else if op=="confirm"||op=="cancel"{
+        let keys:Vec<str>=if op=="confirm"{["op","expected_revision","ticket","consented"]}else{["op","expected_revision","ticket"]}
+        if !fields_match(c,keys)?{fail bad_input()}
+        let revision=c.field("expected_revision")?.as_u64()?;let ticket=c.field("ticket")?.as_u64()?
+        let result=if op=="confirm"{cueframe_core.selector_confirm(mut s,revision,ticket,c.field("consented")?.as_bool()?)}else{cueframe_core.selector_cancel(mut s,revision,ticket)}
+        match result{.Selected(spec)=>{let id=spec.source_id;"{\"code\":\"selected\",\"source_id\":$id}"},.Denied=>"{\"code\":\"denied\"}",.Cancelled=>"{\"code\":\"cancelled\"}",.Stale=>"{\"code\":\"stale\"}",.Missing=>"{\"code\":\"missing\"}"}
+    }else if op=="revoke"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        cueframe_core.selector_revoke(mut s);"{\"code\":\"revoked\"}"
+    }else{fail bad_input()}
+}
+pub fn selection_trace(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["events"])?{fail bad_input()}
+    let rows=c.field("events")?;let s=cueframe_core.new_source_selector();let out="[";let n:u64=0
+    while rows.next_elem()? is .Some(row){if n>=128{fail bad_input()};if n>0{out.push(",")};out.push(selector_event(mut s,row)?);n+=1}
+    if n==0{fail bad_input()};out.push("]")
+    let revision=cueframe_core.selector_revision(s);let count=cueframe_core.selector_count(s);let selected=if cueframe_core.selector_selected(s) is .Some(spec){let id=spec.source_id;"$id"}else{"null"};let pending=if cueframe_core.selector_pending(s) is .Some(p){let id=p.spec.source_id;let t=p.ticket;"{\"source_id\":$id,\"ticket\":$t}"}else{"null"}
+    "{\"simulation\":true,\"external_effects\":false,\"revision\":$revision,\"count\":$count,\"selected\":$selected,\"pending\":$pending,\"outcomes\":$out}"
+}
+pub fn selection_trace_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for byte in chunk.view_of(){if input.len()>=16384{return 2};input.push_byte(byte)};chunk.clear()}
+    try{let text=input.to_str()?;let _=std.json.decode_value_bytes(text,32)?;let out=selection_trace(std.json.Cursor.new(text))?;std.sys.Stdio.write_out("$out\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}

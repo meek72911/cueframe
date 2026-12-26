@@ -1,0 +1,43 @@
+namespace cueframe_core
+fn device()->AudioDeviceSpec{AudioDeviceSpec{id:10,kind:.OwnedProcess,rate:48000}}
+fn packet_audio(lease:u64,pos:u64,pts:u64)->AudioCapturePacket{
+    AudioCapturePacket{epoch:1,source_id:10,lease:lease,sample_position:pos,qpc_100ns:pts,frames:480,byte_len:1920,silent:false,discontinuity:false,timestamp_error:false}
+}
+test "audio capture continuity and silent packet alignment; explicit consent"{
+    let q=new_audio_capture_queue()
+    assert audio_capture_open(mut q,device(),false)==.ConsentRequired
+    assert audio_capture_open(mut q,device(),true)==.Opened(1)
+    let p=packet_audio(1,1000,1000000);p.discontinuity=true
+    assert audio_capture_submit(mut q,p).code==.Queued
+    assert audio_capture_claim(mut q)==.Some(p)
+    assert audio_capture_complete(mut q,1,1)==.Some(AudioRelease{lease:1,may_publish:true})
+    let silent=packet_audio(2,1480,1100000);silent.silent=true;silent.byte_len=0
+    assert audio_capture_submit(mut q,silent).code==.Queued
+    assert audio_capture_status(q).next_position==1960
+    assert audio_capture_claim(mut q)==.Some(silent)
+    assert audio_capture_complete(mut q,1,2)==.Some(AudioRelease{lease:2,may_publish:true})
+}
+test "audio pressure returns every pending lease and blocks old claimed frame publish"{
+    let q=new_audio_capture_queue()
+    assert audio_capture_open(mut q,device(),true)==.Opened(1)
+    assert audio_capture_submit(mut q,packet_audio(1,0,1)).code==.Queued
+    assert audio_capture_claim(mut q) is .Some(_)
+    for i in 2..6{assert audio_capture_submit(mut q,packet_audio(i,(i-1)*480,1+(i-1)*100000)).code==.Queued}
+    let pressure=audio_capture_submit(mut q,packet_audio(6,2400,500001))
+    assert pressure.code==.BackpressureCallerOwned&&pressure.retired.len()==4&&pressure.retired[0]==2&&pressure.retired[3]==5&&pressure.draining
+    assert audio_capture_complete(mut q,1,1)==.Some(AudioRelease{lease:1,may_publish:false})
+    assert audio_capture_status(q).phase==.Idle
+    assert audio_capture_open(mut q,device(),true)==.Opened(2)
+    assert audio_capture_submit(mut q,packet_audio(1,0,1)).code==.RefusedCallerOwned
+}
+test "sample gap or invalid timestamp drains instead of inventing time"{
+    let q=new_audio_capture_queue()
+    assert audio_capture_open(mut q,device(),true)==.Opened(1)
+    assert audio_capture_submit(mut q,packet_audio(1,0,1)).code==.Queued
+    let gap=audio_capture_submit(mut q,packet_audio(2,481,100001))
+    assert gap.code==.DiscontinuityCallerOwned&&gap.retired.len()==1&&gap.retired[0]==1
+    assert audio_capture_status(q).phase==.Idle&&audio_capture_status(q).gaps==1
+    assert audio_capture_open(mut q,device(),true)==.Opened(2)
+    let bad=packet_audio(2,0,1);bad.epoch=2;bad.timestamp_error=true
+    assert audio_capture_submit(mut q,bad).code==.DiscontinuityCallerOwned
+}

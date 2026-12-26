@@ -1,0 +1,61 @@
+namespace cueframe_core
+
+fn choice(id:u64,kind:CaptureKind)->CaptureSpec{CaptureSpec{source_id:id,kind:kind,width:1280,height:720,format:.Bgra8,storage:.Gpu}}
+
+test "selection proposal confirm deny cancel leaves prior source reversible"{
+    let s=new_source_selector();let a=choice(1,.Window);let b=choice(2,.Monitor)
+    assert selector_refresh(mut s,0,[a,b])==.Applied
+    assert selector_selected(s)==.None&&selector_count(s)==2
+    let .Proposed(first)=selector_propose(mut s,1,1)else{assert false;return}
+    assert selector_selected(s)==.None&&selector_pending(s)==.Some(first)
+    assert selector_confirm(mut s,1,first.ticket,true)==.Selected(a)
+    assert selector_selected(s)==.Some(a)
+    let .Proposed(second)=selector_propose(mut s,1,2)else{assert false;return}
+    assert selector_selected(s)==.Some(a)
+    assert selector_confirm(mut s,1,first.ticket,true)==.Stale
+    assert selector_confirm(mut s,1,second.ticket,false)==.Denied
+    assert selector_pending(s)==.None&&selector_selected(s)==.Some(a)
+    let .Proposed(third)=selector_propose(mut s,1,2)else{assert false;return}
+    assert selector_cancel(mut s,1,third.ticket)==.Cancelled
+    assert selector_selected(s)==.Some(a)
+    selector_revoke(mut s);assert selector_selected(s)==.None&&selector_pending(s)==.None
+}
+
+test "source snapshot replacement invalidates stale proposal or changed source"{
+    let s=new_source_selector();let a=choice(1,.Window);let b=choice(2,.Camera)
+    assert selector_refresh(mut s,0,[a,b])==.Applied
+    let .Proposed(p)=selector_propose(mut s,1,1)else{assert false;return}
+    assert selector_confirm(mut s,1,p.ticket,true)==.Selected(a)
+    let .Proposed(q)=selector_propose(mut s,1,2)else{assert false;return}
+    assert selector_refresh(mut s,0,[b])==.Stale
+    assert selector_pending(s)==.Some(q)&&selector_selected(s)==.Some(a)
+    // Same exact source may remain selected; pending click must be re-proposed.
+    assert selector_refresh(mut s,1,[a,b])==.Applied
+    assert selector_pending(s)==.None&&selector_selected(s)==.Some(a)
+    assert selector_confirm(mut s,1,q.ticket,true)==.Stale
+    let mutated=choice(1,.Monitor)
+    assert selector_refresh(mut s,2,[mutated,b])==.Applied
+    assert selector_selected(s)==.None
+    assert selector_propose(mut s,2,1)==.Stale
+    let .Proposed(new)=selector_propose(mut s,3,1)else{assert false;return}
+    assert new.spec.kind==.Monitor
+    assert selector_confirm(mut s,3,new.ticket,false)==.Denied
+    assert selector_selected(s)==.None
+}
+
+test "bounded catalog refuses invalid or duplicate entries atomically"{
+    let s=new_source_selector();let a=choice(1,.Camera)
+    assert selector_refresh(mut s,0,[a])==.Applied
+    let invalid=a;invalid.width=0
+    assert selector_refresh(mut s,1,[invalid])==.Invalid
+    let duplicate=choice(1,.Monitor)
+    assert selector_refresh(mut s,1,[a,duplicate])==.Invalid
+    let too_many:Vec<CaptureSpec>=[]
+    for i in 1..130{too_many.push(choice(i,.Window))}
+    assert selector_refresh(mut s,1,too_many)==.Invalid
+    assert selector_revision(s)==1&&selector_count(s)==1&&selector_at(s,0)==.Some(a)
+    assert selector_propose(mut s,1,99)==.Missing
+    assert selector_at(s,1)==.None
+    assert selector_refresh(mut s,1,[])==.Applied
+    assert selector_count(s)==0&&selector_selected(s)==.None
+}

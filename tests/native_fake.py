@@ -2,6 +2,7 @@
 """Isocast CLI contract double. Outputs dummy bytes, never real footage."""
 import json
 import os
+import struct
 from pathlib import Path
 import sys
 
@@ -59,7 +60,15 @@ elif action == "record":
     folder.mkdir(exist_ok=True)
     clip = folder / "example.mp4"
     if seconds != 4:
-        clip.write_bytes(b"fixture only")
+        def box(kind, payload):
+            return struct.pack(">I4s", 8 + len(payload), kind) + payload
+        headers = box(b"ftyp", b"isom" + bytes(4)) + box(b"mdat", b"fixture only")
+        if seconds != 11:
+            headers += box(b"moov", box(b"free", b""))
+        if seconds == 13:
+            # truncated extended-size box
+            headers += b"\x00\x00\x00\x01free\x00"
+        clip.write_bytes(headers)
     elif clip.exists():
         clip.unlink()
     report = {
@@ -82,6 +91,8 @@ elif action == "record":
         report["files"].append(dict(file))
     if seconds == 9:
         file["duration_seconds"] = 2
+    if seconds == 12:
+        report["files"].append(dict(file))
     if seconds == 10:
         report["captures"] = [{"source": "main-video", "frames_captured": 0}]
     print(json.dumps(report))

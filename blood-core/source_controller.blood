@@ -1,0 +1,36 @@
+namespace cueframe_core
+
+// Combine independently tested selector and lease queue; no actual capture.
+// The trusted adapter must populate the catalog and prove OS consent. Caller
+// bool in an offline transcript is simulation only and never OS permission.
+@derive(Copy,Eq)
+pub enum ControllerOpen {
+    Opened(u64),
+    StaleSelection,
+    MissingSelection,
+    ConsentRequired,
+    Busy,
+    Invalid,
+    Exhausted,
+}
+pub fn source_open_selected(s:SourceSelector,mut q:CaptureQueue,revision:u64,source_id:u64,consented:bool)->ControllerOpen{
+    if selector_revision(s)!=revision{return .StaleSelection}
+    let .Some(spec)=selector_selected(s)else{return .MissingSelection}
+    if spec.source_id!=source_id{return .StaleSelection}
+    match capture_open(mut q,spec,consented){
+        .Opened(e)=>.Opened(e),
+        .ConsentRequired=>.ConsentRequired,
+        .Busy=>.Busy,
+        .Invalid=>.Invalid,
+        .Exhausted=>.Exhausted,
+    }
+}
+// Reconcile after each *successful* selection state change. Return pending
+// release to host immediately exactly once; outstanding claims must complete
+// and cannot publish after revoke. Existing selection on unchanged catalog
+// refresh deliberately remains active; no replacement opens automatically.
+pub fn reconcile_capture_selection(s:SourceSelector,mut q:CaptureQueue)->Option<CaptureStop>{
+    if capture_phase(q)!=.Active{return .None}
+    if capture_active_spec(q)==selector_selected(s){return .None}
+    .Some(capture_stop(mut q))
+}

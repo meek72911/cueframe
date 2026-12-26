@@ -1,0 +1,125 @@
+namespace cueframe_core
+
+// Loopback/mock policy: no URL, credential, network socket or real output handle.
+// A destination ID identifies one independently paced queue. Bytes and actual
+// packets remain owned by the host; admission below is accounting only.
+@derive(Copy, Eq)
+pub enum Transport {
+    Rtmp,
+    Rtmps,
+    Srt,
+}
+@derive(Copy, Eq)
+pub enum DestinationPhase {
+    Idle,
+    Connecting,
+    Live,
+    Backoff,
+    Stopping,
+    Failed,
+}
+@derive(Eq)
+pub struct Destination {
+    pub id:u64,
+    pub transport:Transport,
+    pub phase:DestinationPhase,
+    pub session:u64,
+    pub generation:u64,
+    pub attempt:u64,
+    pub retry_after_ms:u64,
+    pub queued:u64,
+    pub dropped:u64,
+    pub sent:u64,
+}
+@derive(Copy, Eq)
+pub enum DestinationResult {
+    Applied,
+    ConfirmRequired,
+    Invalid,
+    Stale,
+    WrongPhase,
+    DroppedOldest,
+    RetryLimit,
+}
+pub fn new_destination(id:u64,transport:Transport)->Destination{
+    Destination{id:id,transport:transport,phase:.Idle,session:0,generation:0,attempt:0,retry_after_ms:0,queued:0,dropped:0,sent:0}
+}
+pub fn destination_start(mut d:Destination,session:u64,local_confirmation:bool)->DestinationResult{
+    if !local_confirmation{return .ConfirmRequired}
+    if d.id==0||session==0{return .Invalid}
+    if session<=d.session{return .Stale}
+    if d.phase!=.Idle && d.phase!=.Failed{return .WrongPhase}
+    d.session=session
+    d.generation=1
+    d.phase=.Connecting
+    d.attempt=0
+    d.retry_after_ms=0
+    d.queued=0
+    d.dropped=0
+    d.sent=0
+    .Applied
+}
+pub fn destination_connected(mut d:Destination,session:u64,generation:u64)->DestinationResult{
+    if session!=d.session||session==0||generation!=d.generation||generation==0{return .Stale}
+    if d.phase!=.Connecting{return .WrongPhase}
+    d.phase=.Live
+    d.retry_after_ms=0
+    .Applied
+}
+pub fn destination_disconnect(mut d:Destination,session:u64,generation:u64,now_ms:u64)->DestinationResult{
+    if session!=d.session||session==0||generation!=d.generation||generation==0{return .Stale}
+    if d.phase!=.Connecting&&d.phase!=.Live{return .WrongPhase}
+    // A reconnect cannot reuse stale buffered media.
+    d.dropped=d.dropped.saturating_add(d.queued)
+    d.queued=0
+    if d.attempt>=5{
+        d.phase=.Failed
+        d.retry_after_ms=0
+        return .RetryLimit
+    }
+    d.attempt+=1
+    let wait=if d.attempt==1{250}else if d.attempt==2{500}else if d.attempt==3{1000}else if d.attempt==4{2000}else{4000}
+    d.retry_after_ms=now_ms.saturating_add(wait)
+    d.phase=.Backoff
+    .Applied
+}
+pub fn destination_retry(mut d:Destination,session:u64,generation:u64,now_ms:u64)->DestinationResult{
+    if session!=d.session||session==0||generation!=d.generation||generation==0{return .Stale}
+    if d.phase!=.Backoff||now_ms<d.retry_after_ms{return .WrongPhase}
+    d.generation+=1
+    d.phase=.Connecting
+    .Applied
+}
+pub fn destination_enqueue(mut d:Destination,session:u64,generation:u64)->DestinationResult{
+    if session!=d.session||session==0||generation!=d.generation||generation==0{return .Stale}
+    if d.phase!=.Live{return .WrongPhase}
+    if d.queued>=8{
+        // Host must evict owned packet and can resynchronize at keyframe.
+        d.dropped=d.dropped.saturating_add(1)
+        return .DroppedOldest
+    }
+    d.queued+=1
+    .Applied
+}
+pub fn destination_sent(mut d:Destination,session:u64,generation:u64)->DestinationResult{
+    if session!=d.session||session==0||generation!=d.generation||generation==0{return .Stale}
+    if d.phase!=.Live||d.queued==0{return .WrongPhase}
+    d.queued-=1
+    d.sent=d.sent.saturating_add(1)
+    .Applied
+}
+pub fn destination_stop(mut d:Destination,session:u64)->DestinationResult{
+    if session!=d.session||session==0{return .Stale}
+    if d.phase==.Idle||d.phase==.Stopping{return .WrongPhase}
+    d.dropped=d.dropped.saturating_add(d.queued)
+    d.queued=0
+    d.retry_after_ms=0
+    d.phase=.Stopping
+    .Applied
+}
+pub fn destination_stopped(mut d:Destination,session:u64,generation:u64)->DestinationResult{
+    if session!=d.session||session==0||generation!=d.generation||generation==0{return .Stale}
+    if d.phase!=.Stopping{return .WrongPhase}
+    d.phase=.Idle
+    .Applied
+}

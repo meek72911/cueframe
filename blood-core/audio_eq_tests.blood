@@ -1,0 +1,13 @@
+namespace cueframe_core
+fn eq_test_cfg()->EqConfig{EqConfig{bass_q15:32768,mid_q15:32768,treble_q15:32768}}
+test "three band unity exact extreme PCM with no heap allocation"{
+    let .Some(d)=new_eq(eq_test_cfg())else{assert false;return};let s=Vec.filled<i16>(1024,0);for i in 0..s.len(){s[i]=((i.to_i64()*997%65536)-32768).to_i16()};let o=Vec.filled<i16>(s.len(),0)
+    let before=std.perf.heap_allocs();let .Some(stats)=apply_eq(mut d,s,mut o)else{assert false;return};assert std.perf.heap_allocs()==before;for i in 0..s.len(){assert o[i]==s[i]};assert stats.clipped_samples==0&&d.frames==512
+}
+test "all bands zero exact and all bands 2x clips once"{
+    let c=EqConfig{bass_q15:0,mid_q15:0,treble_q15:0};let .Some(a)=new_eq(c)else{assert false;return};let s:Vec<i16>=[20000,-20000,100, -100];let o=Vec.filled<i16>(4,99);assert apply_eq(mut a,s,mut o).is_some();for x in o{assert x==0}
+    let .Some(b)=new_eq(EqConfig{bass_q15:65536,mid_q15:65536,treble_q15:65536})else{assert false;return};let .Some(stats)=apply_eq(mut b,s,mut o)else{assert false;return};assert o[0]==32767&&o[1]== -32768&&o[2]==200&&o[3]== -200&&stats.clipped_samples==2
+}
+test "three-band deterministic chunk invariance and invalid atomic"{
+    let cfg=EqConfig{bass_q15:10000,mid_q15:50000,treble_q15:12345};let .Some(a)=new_eq(cfg)else{assert false;return};let .Some(b)=new_eq(cfg)else{assert false;return};let s=Vec.filled<i16>(512,0);for i in 0..512{s[i]=((i.to_i64()*277%65536)-32768).to_i16()};let x=Vec.filled<i16>(512,0);let y=Vec.filled<i16>(512,0);assert apply_eq(mut a,s,mut x).is_some();assert apply_eq(mut b,s[0..34],mut y[0..34]).is_some();assert apply_eq(mut b,s[34..512],mut y[34..512]).is_some();assert a==b;for i in 0..512{assert x[i]==y[i]};let invalid:Vec<i16>=[1];assert apply_eq(mut b,invalid,mut y[0..1]).is_none()&&b==a
+}

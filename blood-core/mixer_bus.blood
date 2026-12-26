@@ -1,0 +1,56 @@
+namespace cueframe_core
+
+// Bounded four independent source stereo bus. Q15 balance attenuates only
+// opposing side (no crossfeed); source mute outranks solo. Mix before master
+// gain and clip only once, retaining cancellation and headroom. No audio IO.
+@derive(Copy, Eq)
+pub struct BusChannel {
+    pub gain_q15:u32,
+    pub balance_q15:i32,
+    pub muted:bool,
+    pub solo:bool,
+}
+@derive(Copy, Eq)
+pub struct BusMaster {
+    pub gain_q15:u32,
+    pub muted:bool,
+}
+@derive(Copy, Eq)
+pub struct BusStats {
+    pub frames:u64,
+    pub peak_out_left:u32,
+    pub peak_out_right:u32,
+    pub clipped_samples:u64,
+}
+fn bus_abs(n:i64)->u32{if n<0{(-n).to_u32()}else{n.to_u32()}}
+pub fn mix_four_stereo_pcm16(input:[i16],channels:[BusChannel],master:BusMaster,mut output:[i16],mut peaks:[u32])->Option<BusStats>{
+    if channels.len()!=4||peaks.len()!=8||input.len()==0||input.len()%8!=0||input.len()>32768||output.len()!=input.len()/4||master.gain_q15>65536{return .None}
+    let any_solo=false
+    for c in channels{
+        if c.gain_q15>65536||c.balance_q15< -32768||c.balance_q15>32768{return .None}
+        if c.solo{any_solo=true}
+    }
+    for i in 0..8{peaks[i]=0}
+    let s=BusStats{frames:input.len()/8,peak_out_left:0,peak_out_right:0,clipped_samples:0}
+    for frame in 0..s.frames{
+        for side in 0..2{
+            let sum:i64=0
+            for index in 0..4{
+                let c=channels[index]
+                if !c.muted&&(!any_solo||c.solo){
+                    let factor:i64=if side==0&&c.balance_q15>0{32768-c.balance_q15.to_i64()}else if side==1&&c.balance_q15<0{32768+c.balance_q15.to_i64()}else{32768}
+                    let value=input[frame*8+index*2+side].to_i64()*c.gain_q15.to_i64()*factor/1073741824
+                    let pos=index*2+side
+                    peaks[pos]=std.num.max(peaks[pos],bus_abs(value))
+                    sum+=value
+                }
+            }
+            let level=if master.muted{0}else{sum*master.gain_q15.to_i64()/32768}
+            let clipped=std.num.clamp(level,-32768,32767)
+            if level!=clipped{s.clipped_samples+=1}
+            if side==0{s.peak_out_left=std.num.max(s.peak_out_left,bus_abs(clipped))}else{s.peak_out_right=std.num.max(s.peak_out_right,bus_abs(clipped))}
+            output[frame*2+side]=clipped.to_i16()
+        }
+    }
+    .Some(s)
+}

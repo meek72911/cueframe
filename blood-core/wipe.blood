@@ -1,0 +1,14 @@
+namespace cueframe_core
+@derive(Copy,Eq)
+pub enum WipeDirection{LeftToRight,RightToLeft,TopToBottom,BottomToTop}
+// Hard boundary of complete RGBA pixels; exact endpoints, no hidden-color
+// interpolation. Direction refers to revealing the destination from that edge.
+pub fn wipe_rgba8(a:[u8],b:[u8],mut out:[u8],size:SurfaceSize,progress:u32,direction:WipeDirection)->bool{
+    if !valid_surface(size,a.len())||a.len()!=b.len()||a.len()!=out.len()||progress>1000{return false}
+    let t=progress.to_u64();let cols=size.width*t/1000;let rows=size.height*t/1000
+    for y in 0..size.height{for x in 0..size.width{
+        let reveal=match direction{.LeftToRight=>x<cols,.RightToLeft=>x>=size.width-cols,.TopToBottom=>y<rows,.BottomToTop=>y>=size.height-rows}
+        let at=(y*size.width+x)*4
+        for c in 0..4{out[at+c]=if reveal{b[at+c]}else{a[at+c]}}
+    }};true
+}

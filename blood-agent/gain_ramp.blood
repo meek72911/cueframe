@@ -1,0 +1,45 @@
+namespace cueframe_agent
+fn gain_packet(mut ramp:cueframe_core.GainRamp,c:std.json.Cursor)->str fails{std.json.Bad}{
+    let output:Vec<i16>=[]
+    if pcm_fields(c,["gain_q15","ramp_frames","muted"])?{
+        let g=c.field("gain_q15")?.as_u64()?
+        if g>65536{fail bad_pcm()}
+        if !cueframe_core.retarget_gain(mut ramp,g.to_u32(),c.field("ramp_frames")?.as_u64()?,c.field("muted")?.as_bool()?){fail bad_pcm()}
+    }else if pcm_fields(c,["samples"])?{
+        let input=samples(c.field("samples")?)?
+        output=Vec.filled<i16>(input.len(),0)
+        if !cueframe_core.apply_gain_ramp(mut ramp,input,mut output){fail bad_pcm()}
+    }else{fail bad_pcm()}
+    let encoded="["
+    for i in 0..output.len(){
+        if i>0{encoded.push(",")}
+        let v=output[i].to_i64()
+        encoded.push("$v")
+    }
+    encoded.push("]")
+    let current=ramp.current;let target=ramp.target;let muted=ramp.muted;let remaining=ramp.duration-ramp.elapsed
+    "{\"ok\":true,\"scope\":\"offline_pcm16_gain_ramp\",\"samples\":$encoded,\"current_q15\":$current,\"target_q15\":$target,\"remaining_frames\":$remaining,\"muted\":$muted}"
+}
+pub fn gain_ramp_stream() needs {std.sys.Stdio} fails{std.sys.IoError}{
+    let ramp=cueframe_core.new_gain_ramp()
+    let chunk=std.bytes.Bytes.with_capacity(4096)
+    let line=std.bytes.Bytes.with_capacity(4096)
+    let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let body=line.to_str()?
+                        let _=std.json.decode_value_bytes(body,16)?
+                        gain_packet(mut ramp,std.json.Cursor.new(body))?
+                    }catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}
+                }
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear();overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+}

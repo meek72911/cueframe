@@ -1,0 +1,24 @@
+namespace cueframe_core
+fn test_dyn()->DynamicsConfig{DynamicsConfig{gate_enabled:true,gate_open:1000,gate_close:500,gate_hold:2,gate_attack:2,gate_release:2,compressor_enabled:false,threshold:12000,ratio_q8:1024,attack:1,release:2}}
+test "gate hysteresis hold and bounded attack release"{
+    let .Some(d)=new_dynamics(test_dyn())else{assert false;return}
+    let s:Vec<i16>=[100,100,2000,-2000,1000,-500,200,-200,200,-200,100,-100];let o=Vec.filled<i16>(s.len(),0)
+    let .Some(stats)=apply_dynamics(mut d,s,mut o)else{assert false;return}
+    assert o[0]==0&&o[2]==1000&&o[3]== -1000&&o[4]==1000&&o[6]==200&&o[8]==100&&o[10]==0
+    assert stats.closed_frames==3&&stats.peak_in==2000&&stats.peak_out==1000&&d.frames==6
+}
+test "compressor stereo link exact unity bypass and peak bounds"{
+    let c=test_dyn();c.gate_enabled=false;c.compressor_enabled=true;c.attack=1;c.threshold=8000;c.ratio_q8=1024
+    let .Some(d)=new_dynamics(c)else{assert false;return}
+    let s:Vec<i16>=[24000,-12000];let o=Vec.filled<i16>(2,0);let .Some(stats)=apply_dynamics(mut d,s,mut o)else{assert false;return}
+    assert o[0]==12000&&o[1]== -6000&&stats.peak_out==12000
+    c.compressor_enabled=false;let .Some(b)=new_dynamics(c)else{assert false;return};let ext:Vec<i16>=[-32768,32767];assert apply_dynamics(mut b,ext,mut o).is_some()&&o[0]== -32768&&o[1]==32767
+}
+test "dynamics chunk invariance and invalid atomic"{
+    let c=test_dyn();c.compressor_enabled=true;let .Some(a)=new_dynamics(c)else{assert false;return};let .Some(b)=new_dynamics(c)else{assert false;return}
+    let s=Vec.filled<i16>(512,0);for i in 0..512{s[i]=((i.to_i64()*137%65536)-32768).to_i16()}
+    let x=Vec.filled<i16>(512,0);let y=Vec.filled<i16>(512,0)
+    let before=std.perf.heap_allocs();assert apply_dynamics(mut a,s,mut x).is_some();assert std.perf.heap_allocs()==before
+    assert apply_dynamics(mut b,s[0..46],mut y[0..46]).is_some();assert apply_dynamics(mut b,s[46..512],mut y[46..512]).is_some();assert a==b;for i in 0..512{assert x[i]==y[i]}
+    let invalid:Vec<i16>=[99,99,99];assert apply_dynamics(mut b,invalid,mut y[0..3]).is_none()&&b==a
+}

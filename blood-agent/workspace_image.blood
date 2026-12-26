@@ -1,0 +1,63 @@
+namespace cueframe_agent
+// Explicit workspace: version1 one local static image, version2 one typed
+// text overlay and optional image. No system font, path, URL or device access.
+fn text_binding(store:cueframe_core.SceneStore,c:std.json.Cursor)->FixtureImage fails{std.json.Bad}{
+    if !fields_match(c,["id","codes","scale","rgba"])?||c.field("id")?.as_u64()?!=101{fail bad_input()}
+    let .Some(src)=cueframe_core.find_source(store,101)else{fail bad_input()}
+    if src.kind!=.Text{fail bad_input()}
+    let codes:Vec<u8>=[];let arr=c.field("codes")?
+    while arr.next_elem()? is .Some(v){let n=v.as_u64()?;if n>127||codes.len()>=20{fail bad_input()};codes.push(n.to_u8())}
+    let scale=c.field("scale")?.as_u64()?;let .Some(size)=cueframe_core.text_overlay_size(codes,scale)else{fail bad_input()}
+    let color:Vec<u8>=[];let col=c.field("rgba")?
+    while col.next_elem()? is .Some(v){let n=v.as_u64()?;if n>255||color.len()>=4{fail bad_input()};color.push(n.to_u8())}
+    let pixels=Vec.filled<u8>(size.width*size.height*4,0)
+    if !cueframe_core.text_overlay_rgba8(codes,scale,color,mut pixels){fail bad_input()}
+    if src.grade!=cueframe_core.neutral_grade(){let graded=Vec.filled<u8>(pixels.len(),0);if !cueframe_core.color_grade_rgba8(pixels,mut graded,src.grade){fail bad_input()};return FixtureImage{id:101,size:size,rgba:move graded}}
+    FixtureImage{id:101,size:size,rgba:move pixels}
+}
+// Workspace v3 uses the native outline source, not a system font or host text.
+fn sans_binding(store:cueframe_core.SceneStore,c:std.json.Cursor,resolution:u64)->FixtureImage fails{std.json.Bad}{
+    if !fields_match(c,["id","codes","font_size","weight","width","alignment","rgba"])?||c.field("id")?.as_u64()?!=101{fail bad_input()}
+    let .Some(src)=cueframe_core.find_source(store,101)else{fail bad_input()};if src.kind!=.Text{fail bad_input()}
+    let codes:Vec<u8>=[];let arr=c.field("codes")?;while arr.next_elem()? is .Some(v){let n=v.as_u64()?;if n<32||n>126||codes.len()>=20{fail bad_input()};codes.push(n.to_u8())}
+    let font_size=c.field("font_size")?.as_u64()?;let weight=c.field("weight")?.as_u64()?;let width=c.field("width")?.as_u64()?;let alignment=c.field("alignment")?.as_u64()?
+    let .Some(logical)=cueframe_core.sans_overlay_size(codes,font_size,weight,width,alignment)else{fail bad_input()};if logical.width*logical.height*4>16384{fail bad_input()};let size=cueframe_core.SurfaceSize{width:logical.width*resolution,height:logical.height*resolution}
+    let color:Vec<u8>=[];let col=c.field("rgba")?;while col.next_elem()? is .Some(v){let n=v.as_u64()?;if n>255||color.len()>=4{fail bad_input()};color.push(n.to_u8())}
+    let pixels=Vec.filled<u8>(size.width*size.height*4,0);if !cueframe_core.sans_overlay_scaled(codes,font_size,weight,width,alignment,color,mut pixels,resolution){fail bad_input()}
+    if src.grade!=cueframe_core.neutral_grade(){let graded=Vec.filled<u8>(pixels.len(),0);if !cueframe_core.color_grade_rgba8(pixels,mut graded,src.grade){fail bad_input()};return FixtureImage{id:101,size:size,rgba:move graded}}
+    FixtureImage{id:101,size:size,rgba:move pixels}
+}
+pub fn compose_workspace_reference(c:std.json.Cursor,program:bool)->str fails{std.json.Bad}{
+    frame_json(compose_workspace_frame(c,program,1)?,program)
+}
+fn compose_workspace_frame(c:std.json.Cursor,program:bool,resolution:u64)->RenderedFrame fails{std.json.Bad}{
+    if resolution!=1&&resolution!=5{fail bad_input()}
+    if !fields_match(c,["canvas","bindings","workspace"])?{fail bad_input()}
+    let canvas=fixture_size(c.field("canvas")?)?
+    let w=c.field("workspace")?;let version=w.field("workspace_version")?.as_u64()?
+    if version!=1&&version!=2&&version!=3{fail bad_input()}
+    if version==1&&!fields_match(w,["workspace_version","import","assets"])?{fail bad_input()}
+    if (version==2||version==3)&&!fields_match(w,["workspace_version","import","assets","texts"])?{fail bad_input()}
+    let store=cueframe_core.new_scene_store();let _=project_import(mut store,w.field("import")?)?
+    let preview=cueframe_core.preview_scene(store)
+    if cueframe_core.revision(store)!=1||preview==0||cueframe_core.program_scene(store)!=0{fail bad_input()}
+    let assets=w.field("assets")?;let has_image=false
+    if assets.next_elem()? is .Some(a){
+        let .Some(asset_source)=cueframe_core.find_source(store,100)else{fail bad_input()};if asset_source.kind!=.Image{fail bad_input()}
+        if !fields_match(a,["id","size","rgba"])?||a.field("id")?.as_u64()?!=100{fail bad_input()}
+        let size=fixture_size(a.field("size")?)?;if size.width>40||size.height>40{fail bad_input()};has_image=true
+    }
+    if assets.next_elem()?.is_some(){fail bad_input()}
+    if has_image!=cueframe_core.find_source(store,100).is_some()||(version==1&&!has_image){fail bad_input()}
+    let imgs=fixture_bindings(store,c.field("bindings")?,false)?
+    for i in 0..imgs.len(){if imgs[i].id==100||imgs[i].id==101{fail bad_input()}}
+    if has_image{append_bindings(store,w.field("assets")?,false,mut imgs)?}
+    if version==2||version==3{
+        let texts=w.field("texts")?;let .Some(t)=texts.next_elem()? else{fail bad_input()}
+        let item=if version==2{text_binding(store,t)?}else{sans_binding(store,t,resolution)?};if texts.next_elem()?.is_some(){fail bad_input()}
+        let total=if version==3{item.rgba.len()/(resolution*resolution)}else{item.rgba.len()};for i in 0..imgs.len(){total+=imgs[i].rgba.len()}
+        if total>(if version==3{24576}else{16384})||imgs.len()>=8{fail bad_input()};imgs.push(move item)
+    }else if cueframe_core.find_source(store,101).is_some(){fail bad_input()}
+    if program{if cueframe_core.apply(mut store,1,[.TakePreview],true)!=.Applied{fail bad_input()}}
+    render_store_frame(store,imgs,canvas,preview,program,resolution)?
+}

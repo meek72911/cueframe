@@ -1,0 +1,71 @@
+namespace cueframe_agent
+
+// One native scene snapshot drives both generated RGBA and four-source PCM.
+// Fixed interleaved binary protocol per 30-FPS frame: 36,864 RGBA bytes,
+// then 1,600 stereo PCM16LE frames (6,400 bytes). Synthetic only.
+fn av_audio_source(id:u64,kind:cueframe_core.SourceKind,muted:bool)->cueframe_core.Source{
+    cueframe_core.Source{id:id,kind:kind,grade:cueframe_core.neutral_grade(),audio:cueframe_core.Audio{gain_centidb:0,muted:muted}}
+}
+fn av_fixture_size(frames:u64,w:u64,h:u64)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    if frames<1||frames>120{return 2}
+    let ow=if w==128{24}else{w/5};let oh=if h==72{16}else{h/5}
+    let dx=if w==128{3}else{31};let dy=if h==72{2}else{17}
+    let store=cueframe_core.new_scene_store()
+    let edits:Vec<cueframe_core.Edit>=[.AddScene(1),.AddSource(av_audio_source(10,.Display,false)),.AddSource(av_audio_source(11,.Image,false)),.AddSource(av_audio_source(13,.Microphone,false)),.AddSource(av_audio_source(14,.SystemAudio,false)),.AddSource(av_audio_source(15,.AppAudio,false)),.AddLayer(hd_layer(20,10,0,hd_rect(0,0,w,h))),.AddLayer(hd_layer(21,11,1,hd_rect(0,0,ow,oh))),.Stage(1)]
+    if cueframe_core.apply(mut store,0,edits,false)!=.Applied{return 2}
+    let size=cueframe_core.SurfaceSize{width:w,height:h};let solid=cueframe_core.SurfaceSize{width:1,height:1}
+    let video=Vec.filled<u8>(w*h*4,0);let bg:Vec<u8>=[0,32,70,255];let overlay:Vec<u8>=[210,0,120,255]
+    let audio=Vec.filled<i16>(1600*8,0);let mixed=Vec.filled<i16>(1600*2,0);let peaks=Vec.filled<u32>(8,0);let bytes=Vec.filled<u8>(6400,0)
+    let channels=Vec.filled<cueframe_core.BusChannel>(4,cueframe_core.BusChannel{gain_q15:32768,balance_q15:0,muted:false,solo:false})
+    for frame in 0..frames{
+        bg[0]=(24+frame%40).to_u8();overlay[1]=(80+frame%100).to_u8()
+        let rev=cueframe_core.revision(store)
+        // On every take, this fixed fixture intentionally toggles source mute
+        // at frame 15 and half gain at frame 30, alongside visible geometry.
+        let control=cueframe_core.Audio{gain_centidb:if frame>=30{-602}else{0},muted:frame>=15&&frame<30}
+        let patch=hd_rect((frame*dx)%(w-ow+1),(frame*dy)%(h-oh+1),ow,oh)
+        if cueframe_core.apply(mut store,rev,[.Geometry(21,patch),.AudioMix(13,control),.TakePreview],true)!=.Applied{return 2}
+        if cueframe_core.program_scene(store)!=1||cueframe_core.program_layer_count(store)!=2||cueframe_core.program_source_count(store)!=5{return 2}
+        let .Some(layer0)=cueframe_core.program_layer_at(store,0)else{return 2}
+        let .Some(layer1)=cueframe_core.program_layer_at(store,1)else{return 2}
+        if layer0.source!=10||layer1.source!=11{return 2}
+        let .Composited(a)=cueframe_core.compose_rgba8(bg,solid,mut video,size,layer0.rect,layer0.visible)else{return 2}
+        let .Composited(b)=cueframe_core.compose_rgba8(overlay,solid,mut video,size,layer1.rect,layer1.visible)else{return 2}
+        if a.touched!=w*h||b.touched!=ow*oh{return 2}
+        // Read four typed descriptor values from the same immutable Program.
+        // Only two explicitly supported fixture gain values are accepted, not
+        // a general centidB converter (Q15 half approximates -6.02 dB).
+        for i in 0..4{
+            let idx=if i==0{0}else{i+1}
+            let .Some(source)=cueframe_core.program_source_at(store,idx)else{return 2}
+            let expected=if i==0{10}else{12+i}
+            if source.id!=expected{return 2}
+            let gain:u32=if source.audio.gain_centidb==0{32768}else if source.audio.gain_centidb== -602{16384}else{return 2}
+            channels[i]=cueframe_core.BusChannel{gain_q15:gain,balance_q15:0,muted:source.audio.muted,solo:false}
+        }
+        for j in 0..1600{
+            let sample=frame*1600+j
+            for i in 0..4{
+                audio[j*8+i*2]=(((sample*83+i*701)%12000).to_i64()-6000).to_i16()
+                audio[j*8+i*2+1]=(((sample*151+i*913)%16000).to_i64()-8000).to_i16()
+            }
+        }
+        let .Some(stats)=cueframe_core.mix_four_stereo_pcm16(audio,channels,cueframe_core.BusMaster{gain_q15:16384,muted:false},mut mixed,mut peaks)else{return 2}
+        if stats.frames!=1600||stats.clipped_samples!=0{return 2}
+        for i in 0..mixed.len(){
+            let value=mixed[i].to_i64()
+            let u=if value<0{(65536+value).to_u64()}else{value.to_u64()}
+            bytes[i*2]=(u%256).to_u8();bytes[i*2+1]=(u/256).to_u8()
+        }
+        std.sys.Stdio.write_out_no_sigpipe(video)?
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+    }
+    0
+}
+
+pub fn av_fixture_binary(frames:u64)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{av_fixture_size(frames,128,72)?}
+pub fn av_fixture_hd(preset:str,frames:u64)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    if preset=="720"{return av_fixture_size(frames,1280,720)?}
+    if preset=="1080"{return av_fixture_size(frames,1920,1080)?}
+    2
+}

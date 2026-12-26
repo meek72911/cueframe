@@ -1,0 +1,31 @@
+namespace cueframe_core
+// Explicit synthetic fixed chart generation, distinct from any real capture
+// and any arbitrary project. This native planner does not write or run files.
+@derive(Copy,Eq)
+pub enum FixtureRecordProfile{ProgramStill,ProgramStill640,UnifiedAv,Lossless720,Lossless1080,H264720,H2641080}
+@derive(Copy,Eq)
+pub struct FixtureRecordPlan{
+    pub profile:FixtureRecordProfile,
+    pub seconds:u64,
+    pub frames:u64,
+    pub width:u64,
+    pub height:u64,
+    pub audio:bool,
+    pub lossy:bool,
+    pub locally_confirmed:bool,
+}
+pub fn fixture_record_plan(profile:FixtureRecordProfile,seconds:u64,confirmed:bool)->Option<FixtureRecordPlan>{
+    if seconds<1||seconds>4{return .None}
+    let w=match profile{.ProgramStill=>128,.ProgramStill640=>640,.UnifiedAv=>128,.Lossless720=>1280,.H264720=>1280,.Lossless1080=>1920,.H2641080=>1920}
+    let h=match profile{.ProgramStill=>72,.ProgramStill640=>360,.UnifiedAv=>72,.Lossless720=>720,.H264720=>720,.Lossless1080=>1080,.H2641080=>1080}
+    .Some(FixtureRecordPlan{profile:profile,seconds:seconds,frames:seconds*30,width:w,height:h,audio:profile==.UnifiedAv||profile==.H264720||profile==.H2641080,lossy:profile==.H264720||profile==.H2641080,locally_confirmed:confirmed})
+}
+
+// Export an actual already-committed local native high transition, not a live
+// capture or caller-provided video. Host binds the exact current generation.
+@derive(Copy,Eq)
+pub struct TransitionClipPlan{pub steps:u64,pub frames:u64,pub width:u64,pub height:u64,pub locally_confirmed:bool}
+pub fn transition_clip_plan(steps:u64,confirmed:bool)->Option<TransitionClipPlan>{
+    if steps<1||steps>30{return .None}
+    .Some(TransitionClipPlan{steps:steps,frames:steps+1,width:640,height:360,locally_confirmed:confirmed})
+}

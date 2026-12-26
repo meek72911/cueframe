@@ -1,0 +1,32 @@
+namespace cueframe_agent
+// Fixed local fixture binary path: exact two RGBA inputs, bounded frames.
+// EOF before output; no JSON inflation, media path or browser interpolation.
+pub fn transition_binary(steps:u64)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    transition_binary_size(steps,128,72,.None)?
+}
+pub fn scaled_transition_binary(steps:u64)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    transition_binary_size(steps,640,360,.None)?
+}
+pub fn wipe_binary(steps:u64,direction:str,width:u64,height:u64)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let mode:cueframe_core.WipeDirection=if direction=="wipe-left-to-right"{.LeftToRight}else if direction=="wipe-right-to-left"{.RightToLeft}else if direction=="wipe-top-to-bottom"{.TopToBottom}else if direction=="wipe-bottom-to-top"{.BottomToTop}else{return 2}
+    transition_binary_size(steps,width,height,.Some(mode))?
+}
+fn transition_binary_size(steps:u64,width:u64,height:u64,wipe:Option<cueframe_core.WipeDirection>)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let size=width*height*4
+    if steps<1||steps>30||(size!=128*72*4&&size!=640*360*4){return 2}
+    let bytes:Vec<u8>=[]
+    let chunk=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for b in chunk.view_of(){if bytes.len()>=size*2{return 2};bytes.push(b)}
+        chunk.clear()
+    }
+    if bytes.len()!=size*2{return 2}
+    let a=bytes[0..size];let b=bytes[size..size*2]
+    let out=Vec.filled<u8>(size,0)
+    for i in 0..steps+1{
+        let progress=(i*1000/steps).to_u32();let ok=if wipe is .Some(d){cueframe_core.wipe_rgba8(a,b,mut out,cueframe_core.SurfaceSize{width:width,height:height},progress,d)}else{cueframe_core.crossfade_rgba8(a,b,mut out,progress)}
+        if !ok{return 2}
+        std.sys.Stdio.write_out_no_sigpipe(out)?
+    }
+    0
+}

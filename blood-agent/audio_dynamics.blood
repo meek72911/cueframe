@@ -1,0 +1,48 @@
+namespace cueframe_agent
+fn dyn_u32(c:std.json.Cursor)->u32 fails{std.json.Bad}{let n=c.as_u64()?;if n>48000{fail bad_pcm()};n.to_u32()}
+fn dyn_config(c:std.json.Cursor)->cueframe_core.DynamicsConfig fails{std.json.Bad}{
+    if !fields_match(c,["gate_enabled","gate_open","gate_close","gate_hold","gate_attack","gate_release","compressor_enabled","threshold","ratio_q8","attack","release"])?{fail bad_pcm()}
+    let cfg=cueframe_core.DynamicsConfig{gate_enabled:c.field("gate_enabled")?.as_bool()?,gate_open:dyn_u32(c.field("gate_open")?)?,gate_close:dyn_u32(c.field("gate_close")?)?,gate_hold:c.field("gate_hold")?.as_u64()?,gate_attack:dyn_u32(c.field("gate_attack")?)?,gate_release:dyn_u32(c.field("gate_release")?)?,compressor_enabled:c.field("compressor_enabled")?.as_bool()?,threshold:dyn_u32(c.field("threshold")?)?,ratio_q8:dyn_u32(c.field("ratio_q8")?)?,attack:dyn_u32(c.field("attack")?)?,release:dyn_u32(c.field("release")?)?}
+    if !cueframe_core.valid_dynamics(cfg){fail bad_pcm()};cfg
+}
+fn dyn_measure(mut d:cueframe_core.DynamicsState,s:std.json.Cursor)->str fails{std.json.Bad}{
+    let input=samples(s)?;let out=Vec.filled<i16>(input.len(),0);let .Some(stats)=cueframe_core.apply_dynamics(mut d,input,mut out)else{fail bad_pcm()}
+    let encoded="[";for i in 0..out.len(){if i>0{encoded.push(",")};let v=out[i].to_i64();encoded.push("$v")};encoded.push("]")
+    let frames=stats.frames;let total=d.frames;let pi=stats.peak_in;let po=stats.peak_out;let mg=stats.min_gate_q15;let mc=stats.min_compressor_q15;let closed=stats.closed_frames;let g=d.gate_gain;let comp=d.compressor_gain;let open=bool_json(d.open)
+    "{\"ok\":true,\"scope\":\"offline_pcm16_dynamics\",\"frames\":$frames,\"total_frames\":$total,\"samples\":$encoded,\"peak_in\":$pi,\"peak_out\":$po,\"min_gate_q15\":$mg,\"min_compressor_q15\":$mc,\"closed_frames\":$closed,\"gate_q15\":$g,\"compressor_q15\":$comp,\"open\":$open}"
+}
+pub fn dynamics_once(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["config","samples"])?{fail bad_pcm()}
+    let .Some(d)=cueframe_core.new_dynamics(dyn_config(c.field("config")?)?)else{fail bad_pcm()}
+    dyn_measure(mut d,c.field("samples")?)?
+}
+struct DynamicsSession{configured:bool,state:cueframe_core.DynamicsState}
+fn dyn_packet(mut session:DynamicsSession,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if fields_match(c,["config"])?{
+        let .Some(new)=cueframe_core.new_dynamics(dyn_config(c.field("config")?)?)else{fail bad_pcm()}
+        session.state=move new;session.configured=true;return "{\"ok\":true,\"scope\":\"offline_pcm16_dynamics\",\"reset\":true}"
+    }
+    if !fields_match(c,["samples"])?{fail bad_pcm()}
+    if !session.configured{fail bad_pcm()}
+    dyn_measure(mut session.state,c.field("samples")?)?
+}
+pub fn dynamics_stream() needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let defaults=cueframe_core.DynamicsConfig{gate_enabled:false,gate_open:1000,gate_close:500,gate_hold:0,gate_attack:1,gate_release:1,compressor_enabled:false,threshold:8000,ratio_q8:256,attack:1,release:1}
+    let .Some(initial)=cueframe_core.new_dynamics(defaults)else{return}
+    let session=DynamicsSession{configured:false,state:move initial};let chunk=std.bytes.Bytes.with_capacity(4096);let line=std.bytes.Bytes.with_capacity(4096);let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{try{let body=line.to_str()?;let _=std.json.decode_value_bytes(body,16)?;dyn_packet(mut session,std.json.Cursor.new(body))?}catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}}
+                std.sys.Stdio.write_out("$response\n")?;line.clear();overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+}
+pub fn dynamics_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let line=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for byte in chunk.view_of(){if line.len()>=16384{return 2};line.push_byte(byte)};chunk.clear()}
+    try{let text=line.to_str()?;let _=std.json.decode_value_bytes(text,16)?;let result=dynamics_once(std.json.Cursor.new(text))?;std.sys.Stdio.write_out("$result\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}

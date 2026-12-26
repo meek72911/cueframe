@@ -1,0 +1,108 @@
+namespace cueframe_agent
+
+fn retired_json(ids:[u64])->str{
+    let result="["
+    for i in 0..ids.len(){
+        if i>0{result.push(",")}
+        let id=ids[i]
+        result.push("$id")
+    }
+    result.push("]")
+    result
+}
+fn packet_action_json(a:cueframe_core.StreamAction)->str{
+    let code=destination_code(a.code);let ids=retired_json(a.retired)
+    "{\"code\":\"$code\",\"retired\":$ids}"
+}
+fn packet_dest_event(mut s:cueframe_core.PacketStream,c:std.json.Cursor)->str fails{std.json.Bad}{
+    let op=c.field("op")?.as_str()?
+    if op=="status"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        return "{\"code\":\"status\"}"
+    }
+    if op=="start"{
+        if !fields_match(c,["op","session","confirmed"])?{fail bad_input()}
+        let code=destination_code(cueframe_core.packet_start(mut s,c.field("session")?.as_u64()?,c.field("confirmed")?.as_bool()?))
+        return "{\"code\":\"$code\"}"
+    }
+    if op=="claim"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        if cueframe_core.packet_claim(mut s) is .Some(f){
+            let id=f.lease;let session=f.session;let gen=f.generation
+            let bytes=f.bytes;let pts=f.pts_ns;let key=bool_json(f.keyframe)
+            return "{\"code\":\"claimed\",\"lease\":$id,\"session\":$session,\"generation\":$gen,\"bytes\":$bytes,\"pts_ns\":$pts,\"keyframe\":$key}"
+        }
+        return "{\"code\":\"empty\"}"
+    }
+    if op=="stop"{
+        if !fields_match(c,["op","session"])?{fail bad_input()}
+        return packet_action_json(cueframe_core.packet_stop(mut s,c.field("session")?.as_u64()?))
+    }
+    let session=c.field("session")?.as_u64()?
+    let gen=c.field("generation")?.as_u64()?
+    if op=="connected"||op=="stopped"{
+        if !fields_match(c,["op","session","generation"])?{fail bad_input()}
+        let code=destination_code(if op=="connected"{cueframe_core.packet_connected(mut s,session,gen)}else{cueframe_core.packet_stopped(mut s,session,gen)})
+        return "{\"code\":\"$code\"}"
+    }
+    if op=="retry"||op=="disconnect"{
+        if !fields_match(c,["op","session","generation","now_ms"])?{fail bad_input()}
+        let now=c.field("now_ms")?.as_u64()?
+        if op=="disconnect"{return packet_action_json(cueframe_core.packet_disconnect(mut s,session,gen,now))}
+        let code=destination_code(cueframe_core.packet_retry(mut s,session,gen,now))
+        return "{\"code\":\"$code\"}"
+    }
+    if op=="submit"{
+        if !fields_match(c,["op","session","generation","lease","bytes","pts_ns","keyframe"])?{fail bad_input()}
+        let a=cueframe_core.packet_submit(mut s,cueframe_core.StreamPacket{session:session,generation:gen,lease:c.field("lease")?.as_u64()?,bytes:c.field("bytes")?.as_u64()?,pts_ns:c.field("pts_ns")?.as_u64()?,keyframe:c.field("keyframe")?.as_bool()?})
+        let code=match a.code{.Queued=>"queued",.Resynced=>"resynced",.RefusedCallerOwned=>"refused_caller_owned",.DuplicateOwned=>"duplicate_owned",.NeedKeyframe=>"need_keyframe_caller_owned"}
+        let ids=retired_json(a.retired)
+        return "{\"code\":\"$code\",\"retired\":$ids}"
+    }
+    if op=="complete"{
+        if !fields_match(c,["op","session","generation","lease","transport_ok"])?{fail bad_input()}
+        if cueframe_core.packet_complete(mut s,session,gen,c.field("lease")?.as_u64()?,c.field("transport_ok")?.as_bool()?) is .Some(r){
+            let id=r.lease;let sent=bool_json(r.count_as_sent)
+            return "{\"code\":\"released\",\"lease\":$id,\"count_as_sent\":$sent}"
+        }
+        return "{\"code\":\"not_released\"}"
+    }
+    fail bad_input()
+}
+fn packet_dest_status(s:cueframe_core.PacketStream)->str{
+    let d=cueframe_core.packet_status(s)
+    let phase=destination_phase(d.phase);let session=d.session;let gen=d.generation;let retry=d.retry_after_ms
+    let bytes=d.bytes;let pending=d.pending;let claimed=bool_json(d.claimed);let needs_key=bool_json(d.needs_key)
+    let a=d.accepted;let drop=d.dropped;let sent=d.sent
+    "{\"phase\":\"$phase\",\"session\":$session,\"generation\":$gen,\"retry_after_ms\":$retry,\"bytes\":$bytes,\"pending\":$pending,\"claimed\":$claimed,\"needs_key\":$needs_key,\"accepted\":$a,\"dropped\":$drop,\"sent\":$sent}"
+}
+fn packet_stream_event(mut a:cueframe_core.PacketStream,mut b:cueframe_core.PacketStream,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["id","event"])?{fail bad_input()}
+    let id=c.field("id")?.as_u64()?
+    let result=if id==1{packet_dest_event(mut a,c.field("event")?)?}else if id==2{packet_dest_event(mut b,c.field("event")?)?}else{fail bad_input()}
+    let first=packet_dest_status(a);let second=packet_dest_status(b)
+    "{\"ok\":true,\"simulation\":true,\"external_effects\":false,\"result\":$result,\"destinations\":[$first,$second]}"
+}
+pub fn packet_simulation_stream(first_transport:cueframe_core.Transport,second_transport:cueframe_core.Transport)->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let a=cueframe_core.new_packet_stream(1,first_transport);let b=cueframe_core.new_packet_stream(2,second_transport)
+    let chunk=std.bytes.Bytes.with_capacity(4096);let line=std.bytes.Bytes.with_capacity(4096);let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let text=line.to_str()?
+                        let _=std.json.decode_value_bytes(text,32)?
+                        packet_stream_event(mut a,mut b,std.json.Cursor.new(text))?
+                    }catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}
+                }
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear();overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+    let x=cueframe_core.packet_status(a);let y=cueframe_core.packet_status(b)
+    if x.phase==.Idle&&y.phase==.Idle&&!overflow&&line.is_empty(){0}else{2}
+}

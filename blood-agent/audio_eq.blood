@@ -1,0 +1,39 @@
+namespace cueframe_agent
+fn eq_config(c:std.json.Cursor)->cueframe_core.EqConfig fails{std.json.Bad}{
+    if !fields_match(c,["bass_q15","mid_q15","treble_q15"])?{fail bad_pcm()}
+    let a=c.field("bass_q15")?.as_u64()?;let b=c.field("mid_q15")?.as_u64()?;let d=c.field("treble_q15")?.as_u64()?
+    if a>65536||b>65536||d>65536{fail bad_pcm()};cueframe_core.EqConfig{bass_q15:a.to_u32(),mid_q15:b.to_u32(),treble_q15:d.to_u32()}
+}
+fn eq_measure(mut d:cueframe_core.EqState,c:std.json.Cursor)->str fails{std.json.Bad}{
+    let input=samples(c)?;let out=Vec.filled<i16>(input.len(),0);let .Some(stats)=cueframe_core.apply_eq(mut d,input,mut out)else{fail bad_pcm()}
+    let encoded="[";for i in 0..out.len(){if i>0{encoded.push(",")};let v=out[i].to_i64();encoded.push("$v")};encoded.push("]")
+    let frames=stats.frames;let total=d.frames;let pi=stats.peak_in;let po=stats.peak_out;let clips=stats.clipped_samples
+    "{\"ok\":true,\"scope\":\"offline_pcm16_three_band_eq\",\"frames\":$frames,\"total_frames\":$total,\"samples\":$encoded,\"peak_in\":$pi,\"peak_out\":$po,\"clipped_samples\":$clips}"
+}
+pub fn eq_once(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["config","samples"])?{fail bad_pcm()};let .Some(d)=cueframe_core.new_eq(eq_config(c.field("config")?)?)else{fail bad_pcm()};eq_measure(mut d,c.field("samples")?)?
+}
+@derive(Copy)
+struct EqSession{configured:bool,state:cueframe_core.EqState}
+fn eq_packet(mut session:EqSession,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if fields_match(c,["config"])?{let .Some(new)=cueframe_core.new_eq(eq_config(c.field("config")?)?)else{fail bad_pcm()};session.state=new;session.configured=true;return "{\"ok\":true,\"scope\":\"offline_pcm16_three_band_eq\",\"reset\":true}"}
+    if !fields_match(c,["samples"])?||!session.configured{fail bad_pcm()};eq_measure(mut session.state,c.field("samples")?)?
+}
+pub fn eq_stream() needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let .Some(initial)=cueframe_core.new_eq(cueframe_core.EqConfig{bass_q15:32768,mid_q15:32768,treble_q15:32768})else{return}
+    let session=EqSession{configured:false,state:initial};let chunk=std.bytes.Bytes.with_capacity(4096);let line=std.bytes.Bytes.with_capacity(4096);let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){if byte==10{let response=if overflow{"{\"ok\":false}"}else{try{let body=line.to_str()?;let _=std.json.decode_value_bytes(body,16)?;eq_packet(mut session,std.json.Cursor.new(body))?}catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}};std.sys.Stdio.write_out("$response\n")?;line.clear();overflow=false}else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}}
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+}
+pub fn eq_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let line=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for byte in chunk.view_of(){if line.len()>=16384{return 2};line.push_byte(byte)};chunk.clear()}
+    try{let text=line.to_str()?;let _=std.json.decode_value_bytes(text,16)?;let result=eq_once(std.json.Cursor.new(text))?;std.sys.Stdio.write_out("$result\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}
+
+pub fn offline_audio_tools_json()->str{
+    "{\"name\":\"local_audio_eq_measure\",\"description\":\"Process explicit supplied stereo PCM16 with fresh deterministic three-band reference EQ. No device, file, recording, playback or network.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"config\",\"samples\"],\"properties\":{\"config\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"bass_q15\",\"mid_q15\",\"treble_q15\"],\"properties\":{\"bass_q15\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65536},\"mid_q15\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65536},\"treble_q15\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65536}}},\"samples\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":1024,\"items\":{\"type\":\"integer\",\"minimum\":-32768,\"maximum\":32767}}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},{\"name\":\"local_audio_dynamics_measure\",\"description\":\"Process explicit supplied stereo PCM16 with fresh deterministic gate/compressor. No device, file, recording, playback or network.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"config\",\"samples\"],\"properties\":{\"config\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"gate_enabled\",\"gate_open\",\"gate_close\",\"gate_hold\",\"gate_attack\",\"gate_release\",\"compressor_enabled\",\"threshold\",\"ratio_q8\",\"attack\",\"release\"],\"properties\":{\"gate_enabled\":{\"type\":\"boolean\"},\"gate_open\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":32768},\"gate_close\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":32768},\"gate_hold\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":48000},\"gate_attack\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":48000},\"gate_release\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":48000},\"compressor_enabled\":{\"type\":\"boolean\"},\"threshold\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":32768},\"ratio_q8\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":4096},\"attack\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":48000},\"release\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":48000}}},\"samples\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":1024,\"items\":{\"type\":\"integer\",\"minimum\":-32768,\"maximum\":32767}}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}"
+}

@@ -1,0 +1,45 @@
+namespace cueframe_core
+test "44.1 to 48 rational interpolation preserves chunk boundary samples"{
+    let .Some(c)=new_audio_clock(44100)else{assert false}
+    let input:Vec<i16>=[0,0,4800,-4800,9600,-9600]
+    let output=Vec.filled<i16>(6,0)
+    assert resample_required(c,3)==.Some(3)
+    assert resample_stereo(mut c,input,mut output)
+    assert output[0]==0&&output[2]==4410&&output[3]== -4410&&output[4]==8820
+    assert resample_tail_required(c)==.Some(1)
+    let tail=Vec.filled<i16>(2,0)
+    assert finish_resampling(mut c,mut tail)
+    assert tail[0]==9600&&tail[1]== -9600&&c.ended
+    assert audio_pts_ns(c.output_frames)==.Some(83333)
+}
+test "chunked 48k is identity and invalid output unchanged"{
+    let .Some(c)=new_audio_clock(48000)else{assert false}
+    let original=c
+    let input:Vec<i16>=[32767,-32768,2,-3]
+    let wrong:Vec<i16>=[99,99]
+    assert !resample_stereo(mut c,input,mut wrong)
+    assert c==original&&wrong[0]==99
+    let output=Vec.filled<i16>(4,0)
+    assert resample_stereo(mut c,input,mut output)
+    for i in 0..4{assert output[i]==input[i]}
+    let empty:Vec<i16>=[]
+    assert finish_resampling(mut c,mut empty)
+    assert c.output_frames==2
+    assert !resample_stereo(mut c,input,mut output)
+    assert new_audio_clock(96000) is .None
+}
+test "one second of exact 44100 frames outputs 48000 frames including explicit tail"{
+    let .Some(c)=new_audio_clock(44100)else{assert false}
+    let input=Vec.filled<i16>(882,1234)
+    for _i in 0..100{
+        let .Some(count)=resample_required(c,441)else{assert false}
+        let output=Vec.filled<i16>(count*2,0)
+        assert resample_stereo(mut c,input,mut output)
+        for v in output{assert v==1234}
+    }
+    let .Some(count)=resample_tail_required(c)else{assert false}
+    let tail=Vec.filled<i16>(count*2,0)
+    assert finish_resampling(mut c,mut tail)
+    assert c.input_frames==44100&&c.output_frames==48000
+    assert audio_pts_ns(c.output_frames)==.Some(1000000000)
+}

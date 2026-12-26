@@ -1,0 +1,24 @@
+namespace cueframe_core
+test "layer locks guard geometry and reorder while visibility and frozen Program retain semantics"{
+    let store=new_scene_store();let a=Layer{id:1,scene:1,source:2,rect:rect_720(),order:0,visible:true}
+    let b=Layer{id:2,scene:1,source:2,rect:rect_720(),order:1,visible:true}
+    let source=Source{id:2,kind:.Image,grade:neutral_grade(),audio:Audio{gain_centidb:0,muted:false}}
+    assert apply(mut store,0,[.AddScene(1),.AddSource(source),.AddLayer(a),.AddLayer(b),.Stage(1)],false)==.Applied
+    assert apply(mut store,1,[.TakePreview],true)==.Applied
+    assert apply(mut store,2,[.LockLayer(1,true)],false)==.Applied
+    assert layer_locked(store,1)&&locked_layer_count(store)==1
+    let moved=Rect{x:2,y:3,width:100,height:100,crop_left:0,crop_top:0,crop_right:0,crop_bottom:0,opacity_permille:1000}
+    assert apply(mut store,3,[.Visibility(2,false),.Geometry(1,moved)],false)==.Locked
+    assert revision(store)==3&&find_layer(store,2)==.Some(b)
+    assert apply(mut store,3,[.RemoveLayer(1)],true)==.Locked
+    assert apply(mut store,3,[.SwapOrder(2,1)],true)==.Locked
+    assert apply(mut store,3,[.Visibility(1,false)],false)==.Applied
+    assert program_layer_at(store,0)==.Some(a)
+    assert undo(mut store,4,false)==.Applied
+    assert layer_locked(store,1)&&find_layer(store,1)==.Some(a)
+    assert apply(mut store,5,[.LockLayer(1,false),.Geometry(1,moved)],false)==.Applied
+    assert !layer_locked(store,1)
+    assert program_layer_at(store,0)==.Some(a)
+    assert undo(mut store,6,false)==.Applied
+    assert layer_locked(store,1)&&find_layer(store,1)==.Some(a)
+}

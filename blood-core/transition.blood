@@ -1,0 +1,25 @@
+namespace cueframe_core
+
+// Crossfade in premultiplied-alpha space, fixed integer progress (0–1000).
+// Exact endpoints, reverse symmetry, no hidden-color fringe from transparent
+// pixels. This is a deterministic reference RGBA8 transition, not GPU timing.
+pub fn crossfade_rgba8(a:[u8],b:[u8],mut out:[u8],progress:u32)->bool{
+    if a.len()==0||a.len()!=b.len()||a.len()!=out.len()||a.len()%4!=0||a.len()>4_194_304*4||progress>1000{return false}
+    if progress==0||progress==1000{
+        for i in 0..a.len(){out[i]=if progress==0{a[i]}else{b[i]}}
+        return true
+    }
+    let t=progress.to_u64();let u=1000-t
+    for pixel in 0..a.len()/4{
+        let i=pixel*4
+        let aa=a[i+3].to_u64()*u;let ba=b[i+3].to_u64()*t
+        let alpha=aa+ba
+        if alpha<500{
+            for c in 0..4{out[i+c]=0}
+        }else{
+            for c in 0..3{out[i+c]=((a[i+c].to_u64()*aa+b[i+c].to_u64()*ba+alpha/2)/alpha).to_u8()}
+            out[i+3]=((alpha+500)/1000).to_u8()
+        }
+    }
+    true
+}

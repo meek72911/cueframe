@@ -1,0 +1,33 @@
+namespace cueframe_core
+// Stereo complementary first-order 3-band EQ at fixed 48 kHz. The low-pass
+// coefficient is 847/32768 (approximately 200 Hz) and upper low-pass is
+// 10642/32768 (approximately 3 kHz), from round((1-exp(-2*pi*f/fs))*32768).
+// Mid = upper LP - lower LP, high = input - upper LP. Not parametric EQ.
+@derive(Copy, Eq)
+pub struct EqConfig{pub bass_q15:u32,pub mid_q15:u32,pub treble_q15:u32}
+@derive(Copy, Eq)
+pub struct EqState{pub cfg:EqConfig,pub low_l:i64,pub low_r:i64,pub high_l:i64,pub high_r:i64,pub frames:u64}
+@derive(Copy, Eq)
+pub struct EqStats{pub frames:u64,pub peak_in:u32,pub peak_out:u32,pub clipped_samples:u64}
+pub fn valid_eq(c:EqConfig)->bool{c.bass_q15<=65536&&c.mid_q15<=65536&&c.treble_q15<=65536}
+pub fn new_eq(c:EqConfig)->Option<EqState>{if !valid_eq(c){return .None};.Some(EqState{cfg:c,low_l:0,low_r:0,high_l:0,high_r:0,frames:0})}
+fn eq_abs(n:i64)->u32{if n<0{(-n).to_u32()}else{n.to_u32()}}
+fn state_range(n:i64)->bool{n>= -2147483648&&n<=2147418112}
+fn qlp(current:i64,input:i64,coef:i64)->i64{current+(input-current)*coef/32768}
+pub fn apply_eq(mut d:EqState,input:[i16],mut output:[i16])->Option<EqStats>{
+    if !valid_eq(d.cfg)||!state_range(d.low_l)||!state_range(d.low_r)||!state_range(d.high_l)||!state_range(d.high_r)||input.len()==0||input.len()>8192||input.len()%2!=0||input.len()!=output.len(){return .None}
+    let frames=input.len()/2;if d.frames>std.u64.MAX-frames{return .None}
+    let stats=EqStats{frames:frames,peak_in:0,peak_out:0,clipped_samples:0}
+    for i in 0..frames{
+        for side in 0..2{
+            let s=input[i*2+side].to_i64();let x=s*65536;let low=qlp(if side==0{d.low_l}else{d.low_r},x,847);let upper=qlp(if side==0{d.high_l}else{d.high_r},x,10642)
+            if side==0{d.low_l=low;d.high_l=upper}else{d.low_r=low;d.high_r=upper}
+            let mid=upper-low;let high=x-upper
+            let weighted=low*d.cfg.bass_q15.to_i64()+mid*d.cfg.mid_q15.to_i64()+high*d.cfg.treble_q15.to_i64()
+            let raw=weighted/2147483648;let sample=std.num.clamp(raw,-32768,32767)
+            if raw!=sample{stats.clipped_samples+=1}
+            stats.peak_in=std.num.max(stats.peak_in,eq_abs(s));stats.peak_out=std.num.max(stats.peak_out,eq_abs(sample));output[i*2+side]=sample.to_i16()
+        }
+    }
+    d.frames+=frames;.Some(stats)
+}

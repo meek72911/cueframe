@@ -1,0 +1,7 @@
+Package {
+    name: "cueframe_agent"
+    version: "0.1.0"
+    entry: "cueframe_agent.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "cueframe_core", source: .Path { path: "../blood-core" }, caps: [] }]
+}

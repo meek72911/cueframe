@@ -1,0 +1,21 @@
+namespace cueframe_agent
+// Stateless bounded typed project transaction; no assets, paths or live state.
+// Host retains all original workspace fields and applies only returned x/y.
+pub fn selection_move(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["import","scene","ids","dx","dy"])?{fail bad_input()}
+    let store=cueframe_core.new_scene_store();let _=project_import(mut store,c.field("import")?)?
+    if cueframe_core.revision(store)!=1||cueframe_core.program_scene(store)!=0{fail bad_input()}
+    let scene=c.field("scene")?.as_u64()?;let dx=c.field("dx")?.as_i64()?;let dy=c.field("dy")?.as_i64()?
+    let ids:Vec<u64>=[];let elems=c.field("ids")?
+    while elems.next_elem()? is .Some(item){if ids.len()>=16{fail bad_input()};ids.push(item.as_u64()?)}
+    let code=cueframe_core.move_layer_selection(mut store,1,scene,ids,dx,dy);let label=code_name(code)
+    if code!=.Applied{return "{\"ok\":false,\"scope\":\"layer_selection_move\",\"code\":\"$label\",\"positions\":[]}"}
+    let rows="["
+    for i in 0..ids.len(){let id=ids[i];let .Some(layer)=cueframe_core.find_layer(store,id)else{fail bad_input()};let x=layer.rect.x;let y=layer.rect.y;if i>0{rows.push(",")};rows.push("{\"id\":$id,\"x\":$x,\"y\":$y}")};rows.push("]")
+    "{\"ok\":true,\"scope\":\"layer_selection_move\",\"code\":\"applied\",\"positions\":$rows}"
+}
+pub fn selection_move_stdin()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096);let input=std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut chunk)?>0{for b in chunk.view_of(){if input.len()>=24576{return 2};input.push_byte(b)};chunk.clear()}
+    try{let body=input.to_str()?;let _=std.json.decode_value_bytes(body,32)?;let result=selection_move(std.json.Cursor.new(body))?;std.sys.Stdio.write_out("$result\n")?;0}catch{std.Malformed{..}=>2,std.json.Bad{..}=>2,_=>?}
+}

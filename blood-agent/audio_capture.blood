@@ -1,0 +1,79 @@
+namespace cueframe_agent
+fn audio_device_kind(v:str)->cueframe_core.AudioDeviceKind fails{std.json.Bad}{
+    match v{"owned_process"=>.OwnedProcess,"microphone"=>.Microphone,"system"=>.System,_=>fail bad_input()}
+}
+fn ac_status(q:cueframe_core.AudioCaptureQueue)->str{
+    let s=cueframe_core.audio_capture_status(q)
+    let phase=match s.phase{.Idle=>"idle",.Active=>"active",.Draining=>"draining"}
+    let e=s.epoch;let n=s.pending;let claimed=bool_json(s.claimed);let a=s.accepted;let r=s.retired;let c=s.completed;let gaps=s.gaps;let next=s.next_position
+    "{\"phase\":\"$phase\",\"epoch\":$e,\"pending\":$n,\"claimed\":$claimed,\"accepted\":$a,\"retired\":$r,\"completed\":$c,\"gaps\":$gaps,\"next_position\":$next}"
+}
+fn ac_packet(mut q:cueframe_core.AudioCaptureQueue,c:std.json.Cursor)->str fails{std.json.Bad}{
+    let op=c.field("op")?.as_str()?
+    if op=="open"{
+        if !fields_match(c,["op","source_id","kind","rate","consented"])?{fail bad_input()}
+        let spec=cueframe_core.AudioDeviceSpec{id:c.field("source_id")?.as_u64()?,kind:audio_device_kind(c.field("kind")?.as_str()?)?,rate:capture_u32(c.field("rate")?)?}
+        return match cueframe_core.audio_capture_open(mut q,spec,c.field("consented")?.as_bool()?){
+            .Opened(e)=>"{\"code\":\"opened\",\"epoch\":$e}",
+            .ConsentRequired=>"{\"code\":\"consent_required\"}",.Busy=>"{\"code\":\"busy\"}",.Invalid=>"{\"code\":\"invalid\"}",.Exhausted=>"{\"code\":\"exhausted\"}"
+        }
+    }
+    if op=="submit"{
+        if !fields_match(c,["op","epoch","source_id","lease","sample_position","qpc_100ns","frames","byte_len","silent","discontinuity","timestamp_error"])?{fail bad_input()}
+        let p=cueframe_core.AudioCapturePacket{epoch:c.field("epoch")?.as_u64()?,source_id:c.field("source_id")?.as_u64()?,lease:c.field("lease")?.as_u64()?,sample_position:c.field("sample_position")?.as_u64()?,qpc_100ns:c.field("qpc_100ns")?.as_u64()?,frames:capture_u32(c.field("frames")?)?,byte_len:capture_u32(c.field("byte_len")?)?,silent:c.field("silent")?.as_bool()?,discontinuity:c.field("discontinuity")?.as_bool()?,timestamp_error:c.field("timestamp_error")?.as_bool()?}
+        let a=cueframe_core.audio_capture_submit(mut q,p)
+        let code=match a.code{.Queued=>"queued",.RefusedCallerOwned=>"refused_caller_owned",.DuplicateOwned=>"duplicate_owned",.DiscontinuityCallerOwned=>"discontinuity_caller_owned",.BackpressureCallerOwned=>"backpressure_caller_owned"}
+        let retired=retired_json(a.retired);let draining=bool_json(a.draining)
+        return "{\"code\":\"$code\",\"retired\":$retired,\"draining\":$draining}"
+    }
+    if op=="claim"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        if cueframe_core.audio_capture_claim(mut q) is .Some(p){
+            let id=p.lease;let epoch=p.epoch;let pos=p.sample_position;let pts=p.qpc_100ns;let frames=p.frames;let silent=bool_json(p.silent)
+            return "{\"code\":\"claimed\",\"lease\":$id,\"epoch\":$epoch,\"sample_position\":$pos,\"qpc_100ns\":$pts,\"frames\":$frames,\"silent\":$silent}"
+        }
+        return "{\"code\":\"empty\"}"
+    }
+    if op=="complete"{
+        if !fields_match(c,["op","epoch","lease"])?{fail bad_input()}
+        if cueframe_core.audio_capture_complete(mut q,c.field("epoch")?.as_u64()?,c.field("lease")?.as_u64()?) is .Some(r){
+            let id=r.lease;let publish=bool_json(r.may_publish)
+            return "{\"code\":\"released\",\"lease\":$id,\"may_publish\":$publish}"
+        }
+        return "{\"code\":\"not_owned\"}"
+    }
+    if op=="stop"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        let r=cueframe_core.audio_capture_stop(mut q);let retired=retired_json(r.retired);let draining=bool_json(r.draining)
+        return "{\"code\":\"stopped\",\"retired\":$retired,\"draining\":$draining}"
+    }
+    if op=="status"{
+        if !fields_match(c,["op"])?{fail bad_input()}
+        return "{\"code\":\"status\"}"
+    }
+    fail bad_input()
+}
+pub fn audio_capture_stream()->u8 needs{std.sys.Stdio} fails{std.sys.IoError}{
+    let q=cueframe_core.new_audio_capture_queue()
+    let chunk=std.bytes.Bytes.with_capacity(4096);let line=std.bytes.Bytes.with_capacity(4096);let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let text=line.to_str()?
+                        let _=std.json.decode_value_bytes(text,32)?
+                        let result=ac_packet(mut q,std.json.Cursor.new(text))?
+                        let status=ac_status(q)
+                        "{\"ok\":true,\"simulation\":true,\"external_effects\":false,\"result\":$result,\"status\":$status}"
+                    }catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}
+                }
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear();overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+    if cueframe_core.audio_capture_status(q).phase==.Idle&&!overflow&&line.is_empty(){0}else{2}
+}

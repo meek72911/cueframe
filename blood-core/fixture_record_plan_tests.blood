@@ -1,0 +1,21 @@
+namespace cueframe_core
+test "fixture recorder dimensions audio and codec fixed by approved profile, not caller arbitrary settings"{
+    let .Some(a)=fixture_record_plan(.UnifiedAv,2,false)else{assert false}
+    assert a.frames==60&&a.width==128&&a.height==72&&a.audio&&!a.lossy&&!a.locally_confirmed
+    let .Some(b)=fixture_record_plan(.H2641080,4,true)else{assert false}
+    assert b.frames==120&&b.width==1920&&b.height==1080&&b.audio&&b.lossy&&b.locally_confirmed
+    let .Some(c)=fixture_record_plan(.Lossless720,1,true)else{assert false}
+    assert c.frames==30&&c.width==1280&&c.height==720&&!c.audio&&!c.lossy
+    let .Some(d)=fixture_record_plan(.ProgramStill,3,true)else{assert false}
+    assert d.frames==90&&d.width==128&&d.height==72&&!d.audio&&!d.lossy
+    let .Some(e)=fixture_record_plan(.ProgramStill640,4,true)else{assert false}
+    assert e.frames==120&&e.width==640&&e.height==360&&!e.audio&&!e.lossy&&e.locally_confirmed
+    assert fixture_record_plan(.UnifiedAv,0,true) is .None
+    assert fixture_record_plan(.H264720,5,true) is .None
+}
+
+test "committed transition clip plan has exact endpoint-inclusive frames and bounds"{
+    let .Some(a)=transition_clip_plan(6,true)else{assert false};assert a.frames==7&&a.width==640&&a.height==360&&a.locally_confirmed
+    let .Some(b)=transition_clip_plan(30,false)else{assert false};assert b.frames==31&&!b.locally_confirmed
+    assert transition_clip_plan(0,true) is .None&&transition_clip_plan(31,true) is .None
+}

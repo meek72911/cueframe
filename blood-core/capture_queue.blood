@@ -1,0 +1,161 @@
+namespace cueframe_core
+
+// Pure capability-free source lifetime and frame lease controller. The future
+// host owns WGC/DXGI/MediaFoundation objects and actually obtains user consent.
+// Blood stores opaque IDs/metadata, never HWND, COM pointer, device, path, or
+// permission to capture. One pending latest frame and one in-flight frame.
+@derive(Copy,Eq)
+pub enum CaptureKind { Window, Monitor, Camera }
+@derive(Copy,Eq)
+pub enum CaptureFormat { Bgra8, Rgba8, Nv12 }
+@derive(Copy,Eq)
+pub enum CaptureStorage { Cpu, Gpu }
+@derive(Copy,Eq)
+pub enum CapturePhase { Idle, Active, Draining }
+@derive(Copy,Eq)
+pub struct CaptureSpec {
+    pub source_id:u64,
+    pub kind:CaptureKind,
+    pub width:u32,
+    pub height:u32,
+    pub format:CaptureFormat,
+    pub storage:CaptureStorage,
+}
+@derive(Copy,Eq)
+pub struct CaptureFrame {
+    pub epoch:u64,
+    pub source_id:u64,
+    pub lease:u64,
+    pub pts_ns:u64,
+    pub width:u32,
+    pub height:u32,
+    pub stride:u32,
+    pub byte_len:u32,
+    pub format:CaptureFormat,
+    pub storage:CaptureStorage,
+}
+@derive(Copy,Eq)
+pub enum CaptureOpen { Opened(u64), ConsentRequired, Busy, Invalid, Exhausted }
+@derive(Copy,Eq)
+pub enum CaptureAdmission {
+    Queued,
+    Replaced(u64),  // host releases the retired pending lease exactly once
+    Refused,        // proposed new lease remains caller-owned; do not publish
+    DuplicateOwned, // same ID currently owned; host must not release this ID
+}
+@derive(Copy,Eq)
+pub enum CaptureClaim { Frame(CaptureFrame), Empty, Busy }
+@derive(Copy,Eq)
+pub struct CaptureRelease {
+    pub lease:u64,
+    pub may_publish:bool,
+}
+@derive(Copy,Eq)
+pub enum CaptureComplete { Released(CaptureRelease), NotOwned }
+@derive(Copy,Eq)
+pub struct CaptureStop {
+    pub retired:Option<u64>,
+    pub draining:bool,
+}
+@derive(Copy,Eq)
+pub struct CaptureStats {
+    pub accepted:u64,
+    pub dropped_pending:u64,
+    pub refused:u64,
+    pub completed:u64,
+}
+pub struct CaptureQueue {
+    priv phase:CapturePhase,
+    priv epoch:u64,
+    priv spec:Option<CaptureSpec>,
+    priv pending:Option<CaptureFrame>,
+    priv in_flight:Option<CaptureFrame>,
+    priv last_pts:Option<u64>,
+    priv highest_lease:u64,
+    priv counters:CaptureStats,
+}
+pub fn new_capture_queue()->CaptureQueue{
+    CaptureQueue{phase:.Idle,epoch:0,spec:.None,pending:.None,in_flight:.None,last_pts:.None,highest_lease:0,counters:CaptureStats{accepted:0,dropped_pending:0,refused:0,completed:0}}
+}
+pub fn capture_phase(q:CaptureQueue)->CapturePhase{q.phase}
+pub fn capture_active_spec(q:CaptureQueue)->Option<CaptureSpec>{q.spec}
+pub fn capture_epoch(q:CaptureQueue)->u64{q.epoch}
+pub fn capture_stats(q:CaptureQueue)->CaptureStats{q.counters}
+fn bump(x:u64)->u64{if x==std.u64.MAX{x}else{x+1}}
+fn valid_capture_dimensions(w:u32,h:u32,format:CaptureFormat)->bool{
+    if w==0||h==0||w>4096||h>4096||w.to_u64()*h.to_u64()>4_194_304{return false}
+    format!=.Nv12||(w%2==0&&h%2==0)
+}
+pub fn capture_open(mut q:CaptureQueue,spec:CaptureSpec,host_consented:bool)->CaptureOpen{
+    if !host_consented{return .ConsentRequired}
+    if q.phase!=.Idle||q.pending.is_some()||q.in_flight.is_some(){return .Busy}
+    if spec.source_id==0||!valid_capture_dimensions(spec.width,spec.height,spec.format){return .Invalid}
+    if q.epoch==std.u64.MAX{return .Exhausted}
+    q.epoch+=1
+    q.spec=.Some(spec)
+    q.phase=.Active
+    q.last_pts=.None
+    q.counters=CaptureStats{accepted:0,dropped_pending:0,refused:0,completed:0}
+    // highest_lease intentionally spans all opens in this controller. Host
+    // issues unique strictly increasing IDs instead of recycling raw handles.
+    .Opened(q.epoch)
+}
+fn valid_capture_frame(f:CaptureFrame,s:CaptureSpec)->bool{
+    if f.source_id!=s.source_id||f.lease==0||f.width!=s.width||f.height!=s.height||f.format!=s.format||f.storage!=s.storage{return false}
+    if !valid_capture_dimensions(f.width,f.height,f.format){return false}
+    // GPU leases carry only opaque host IDs: no guessed row pitch or CPU map.
+    if f.storage==.Gpu{return f.stride==0&&f.byte_len==0}
+    let minimum=if f.format==.Nv12{f.width}else{f.width*4}
+    // Limit row padding, products and bytes before arithmetic. NV12 uses
+    // equal-stride luma and chroma planes and even dimensions.
+    if f.stride<minimum||f.stride>minimum+4096{return false}
+    if f.format==.Nv12&&f.stride%2!=0{return false}
+    let rows=if f.format==.Nv12{f.height+f.height/2}else{f.height}
+    f.byte_len.to_u64()==f.stride.to_u64()*rows.to_u64()&&f.byte_len<=32*1024*1024
+}
+fn duplicate_capture_lease(q:CaptureQueue,lease:u64)->bool{
+    if q.pending is .Some(f){if f.lease==lease{return true}}
+    if q.in_flight is .Some(f){if f.lease==lease{return true}}
+    false
+}
+pub fn capture_submit(mut q:CaptureQueue,f:CaptureFrame)->CaptureAdmission{
+    if duplicate_capture_lease(q,f.lease){q.counters.refused=bump(q.counters.refused);return .DuplicateOwned}
+    let .Some(spec)=q.spec else{q.counters.refused=bump(q.counters.refused);return .Refused}
+    if q.phase!=.Active||f.epoch!=q.epoch||f.lease<=q.highest_lease||!valid_capture_frame(f,spec){q.counters.refused=bump(q.counters.refused);return .Refused}
+    if q.last_pts is .Some(old){if f.pts_ns<=old{q.counters.refused=bump(q.counters.refused);return .Refused}}
+    let old=q.pending
+    q.pending=.Some(f)
+    q.last_pts=.Some(f.pts_ns)
+    q.highest_lease=f.lease
+    q.counters.accepted=bump(q.counters.accepted)
+    if old is .Some(retired){q.counters.dropped_pending=bump(q.counters.dropped_pending);return .Replaced(retired.lease)}
+    .Queued
+}
+pub fn capture_claim(mut q:CaptureQueue)->CaptureClaim{
+    if q.in_flight.is_some(){return .Busy}
+    if q.phase!=.Active{return .Empty}
+    let .Some(f)=q.pending else{return .Empty}
+    q.pending=.None
+    q.in_flight=.Some(f)
+    .Frame(f)
+}
+pub fn capture_complete(mut q:CaptureQueue,epoch:u64,lease:u64)->CaptureComplete{
+    let .Some(f)=q.in_flight else{return .NotOwned}
+    if f.epoch!=epoch||f.lease!=lease{return .NotOwned}
+    let publish=q.phase==.Active&&q.epoch==epoch
+    q.in_flight=.None
+    q.counters.completed=bump(q.counters.completed)
+    if q.phase==.Draining{q.phase=.Idle;q.spec=.None;q.last_pts=.None}
+    .Released(CaptureRelease{lease:lease,may_publish:publish})
+}
+// Host uses the same fail-closed stop for user revoke, source close, resize,
+// device loss. A new capture_open is permitted only after the old in-flight
+// lease completes and the host revalidates selection/consent. No auto-fallback.
+pub fn capture_stop(mut q:CaptureQueue)->CaptureStop{
+    let retired:Option<u64>=if q.pending is .Some(f){.Some(f.lease)}else{.None}
+    if retired.is_some(){q.counters.dropped_pending=bump(q.counters.dropped_pending)}
+    q.pending=.None
+    if q.in_flight.is_some(){q.phase=.Draining;return CaptureStop{retired:retired,draining:true}}
+    q.phase=.Idle;q.spec=.None;q.last_pts=.None
+    CaptureStop{retired:retired,draining:false}
+}

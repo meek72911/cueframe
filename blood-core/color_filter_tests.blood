@@ -1,0 +1,20 @@
+namespace cueframe_core
+test "color grade neutral exact all possible channel bytes and hidden alpha"{
+    let src=Vec.filled<u8>(256*4,0)
+    for i in 0..256{src[i*4]=i.to_u8();src[i*4+1]=(255-i).to_u8();src[i*4+2]=(i%13*17).to_u8();src[i*4+3]=(i*13%256).to_u8()}
+    let out=Vec.filled<u8>(src.len(),99);let before=std.perf.heap_allocs()
+    assert color_grade_rgba8(src,mut out,ColorGrade{saturation:1000,contrast:1000,lift:1000});assert std.perf.heap_allocs()==before
+    for i in 0..src.len(){assert src[i]==out[i]}
+}
+test "color grade monochrome, contrast midpoint and lift preserve alpha"{
+    let s:Vec<u8>=[255,0,0,17,0,255,0,43,0,0,255,0];let out=Vec.filled<u8>(12,0)
+    assert color_grade_rgba8(s,mut out,ColorGrade{saturation:0,contrast:1000,lift:1000})
+    assert out[0]==54&&out[1]==54&&out[2]==54&&out[3]==17&&out[4]==182&&out[5]==182&&out[6]==182&&out[7]==43&&out[8]==18&&out[9]==18&&out[10]==18&&out[11]==0
+    assert color_grade_rgba8(s,mut out,ColorGrade{saturation:1000,contrast:0,lift:1000});for p in 0..3{for c in 0..3{assert out[p*4+c]==128};assert out[p*4+3]==s[p*4+3]}
+    assert color_grade_rgba8(s,mut out,ColorGrade{saturation:2000,contrast:2000,lift:0});for p in 0..3{assert out[p*4+3]==s[p*4+3]}
+}
+test "invalid color grade writes nothing"{
+    let s:Vec<u8>=[0,12,35,255];let out=Vec.filled<u8>(4,99)
+    assert !color_grade_rgba8(s,mut out,ColorGrade{saturation:2001,contrast:1000,lift:1000});for v in out{assert v==99}
+    let small=Vec.filled<u8>(3,11);assert !color_grade_rgba8(s,mut small,ColorGrade{saturation:1000,contrast:1000,lift:1000});for v in small{assert v==11}
+}

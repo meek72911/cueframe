@@ -1,0 +1,247 @@
+namespace cueframe_agent
+
+// In-memory opt-in draft tools only. No file paths, URLs, device handles,
+// real program output, stream keys or external actions are accepted.
+fn bad_input() -> std.json.Bad {
+    std.json.Bad { at: 0, expected: "known typed draft operation", found: .Other }
+}
+
+fn fields_match(c: std.json.Cursor, allowed: [str]) -> bool fails { std.json.Bad } {
+    let count: u64 = 0
+    let seen: Vec<str> = []
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let allowed_key = false
+        for k in allowed { if k == key { allowed_key = true } }
+        if !allowed_key || seen.contains(key) { return false }
+        seen.push(key)
+        count += 1
+    }
+    count == allowed.len()
+}
+
+fn grade_from(c:std.json.Cursor)->cueframe_core.ColorGrade fails{std.json.Bad}{
+    if !fields_match(c,["saturation","contrast","lift"])?{fail bad_input()}
+    let a=c.field("saturation")?.as_u64()?;let b=c.field("contrast")?.as_u64()?;let d=c.field("lift")?.as_u64()?
+    if a>2000||b>2000||d>2000{fail bad_input()}
+    cueframe_core.ColorGrade{saturation:a.to_u32(),contrast:b.to_u32(),lift:d.to_u32()}
+}
+fn kind_from(s: str) -> cueframe_core.SourceKind fails { std.json.Bad } {
+    match s {
+        "display" => .Display,
+        "window" => .Window,
+        "game" => .Game,
+        "camera" => .Camera,
+        "card" => .Card,
+        "media" => .Media,
+        "browser" => .Browser,
+        "text" => .Text,
+        "image" => .Image,
+        "microphone" => .Microphone,
+        "system_audio" => .SystemAudio,
+        "app_audio" => .AppAudio,
+        _ => fail bad_input(),
+    }
+}
+
+fn rect_from(c: std.json.Cursor) -> cueframe_core.Rect fails { std.json.Bad } {
+    let keys: Vec<str> = ["x","y","width","height","crop_left","crop_top","crop_right","crop_bottom","opacity_permille"]
+    if !fields_match(c,keys)? { fail bad_input() }
+    let x = c.field("x")?.as_i64()?
+    let y = c.field("y")?.as_i64()?
+    let w = c.field("width")?.as_u64()?
+    let h = c.field("height")?.as_u64()?
+    let cl = c.field("crop_left")?.as_u64()?
+    let ct = c.field("crop_top")?.as_u64()?
+    let cr = c.field("crop_right")?.as_u64()?
+    let cb = c.field("crop_bottom")?.as_u64()?
+    let op = c.field("opacity_permille")?.as_u64()?
+    if x < -16384 || x > 16384 || y < -16384 || y > 16384 || w > 16384 || h > 16384 ||
+       cl > 16384 || ct > 16384 || cr > 16384 || cb > 16384 || op > 1000 { fail bad_input() }
+    cueframe_core.Rect { x: x.to_i32(), y: y.to_i32(), width: w.to_u32(), height: h.to_u32(), crop_left: cl.to_u32(), crop_top: ct.to_u32(), crop_right: cr.to_u32(), crop_bottom: cb.to_u32(), opacity_permille: op.to_u32() }
+}
+
+fn parse_edit(c: std.json.Cursor) -> cueframe_core.Edit fails { std.json.Bad } {
+    let kind = c.field("kind")?.as_str()?
+    if kind == "add_scene" {
+        if !fields_match(c,["kind","id"])? { fail bad_input() }
+        return .AddScene(c.field("id")?.as_u64()?)
+    }
+    if kind == "add_source" {
+        if !fields_match(c,["kind","id","source_kind"])? { fail bad_input() }
+        let src = cueframe_core.Source { id: c.field("id")?.as_u64()?, kind: kind_from(c.field("source_kind")?.as_str()?)?, grade:cueframe_core.neutral_grade(),audio: cueframe_core.Audio { gain_centidb: 0, muted: false } }
+        return .AddSource(src)
+    }
+    if kind == "add_layer" {
+        if !fields_match(c,["kind","id","scene","source","order","rect","visible"])? { fail bad_input() }
+        let z = c.field("order")?.as_u64()?
+        if z >= 512 { fail bad_input() }
+        let layer = cueframe_core.Layer { id: c.field("id")?.as_u64()?, scene: c.field("scene")?.as_u64()?, source: c.field("source")?.as_u64()?, rect: rect_from(c.field("rect")?)?, order: z.to_u16(), visible: c.field("visible")?.as_bool()? }
+        return .AddLayer(layer)
+    }
+    if kind == "geometry" {
+        if !fields_match(c,["kind","id","rect"])? { fail bad_input() }
+        return .Geometry(c.field("id")?.as_u64()?,rect_from(c.field("rect")?)?)
+    }
+    if kind=="lock_layer"{
+        if !fields_match(c,["kind","id","locked"])?{fail bad_input()}
+        return .LockLayer(c.field("id")?.as_u64()?,c.field("locked")?.as_bool()?)
+    }
+    if kind == "visibility" {
+        if !fields_match(c,["kind","id","visible"])? { fail bad_input() }
+        return .Visibility(c.field("id")?.as_u64()?,c.field("visible")?.as_bool()?)
+    }
+    if kind == "remove_layer" || kind == "remove_source" || kind == "remove_scene" {
+        if !fields_match(c,["kind","id"])? { fail bad_input() }
+        let id = c.field("id")?.as_u64()?
+        if kind == "remove_layer" { return .RemoveLayer(id) }
+        if kind == "remove_source" { return .RemoveSource(id) }
+        return .RemoveScene(id)
+    }
+    if kind == "swap_order" {
+        if !fields_match(c,["kind","first","second"])? { fail bad_input() }
+        return .SwapOrder(c.field("first")?.as_u64()?,c.field("second")?.as_u64()?)
+    }
+    if kind == "source_grade" {
+        if !fields_match(c,["kind","id","grade"])?{fail bad_input()}
+        return .SourceGrade(c.field("id")?.as_u64()?,grade_from(c.field("grade")?)?)
+    }
+    if kind == "audio_mix" {
+        if !fields_match(c,["kind","id","gain_centidb","muted"])? { fail bad_input() }
+        return .AudioMix(c.field("id")?.as_u64()?,cueframe_core.Audio { gain_centidb: c.field("gain_centidb")?.as_i64()?, muted: c.field("muted")?.as_bool()? })
+    }
+    if kind == "stage" {
+        if !fields_match(c,["kind","id"])? { fail bad_input() }
+        return .Stage(c.field("id")?.as_u64()?)
+    }
+    fail bad_input()
+}
+
+fn code_name(code: cueframe_core.EditCode) -> str {
+    match code {
+        .Applied => "applied",
+        .StaleRevision => "stale_revision",
+        .Locked => "locked",
+        .Invalid => "invalid",
+        .Capacity => "capacity",
+        .Missing => "missing",
+        .Duplicate => "duplicate",
+        .ConfirmTake => "confirmation_required",
+        .NothingToUndo => "nothing_to_undo",
+        .RevisionExhausted => "revision_exhausted",
+    }
+}
+
+pub fn status_json(store: cueframe_core.SceneStore) -> str {
+    let rev = cueframe_core.revision(store)
+    let sources = cueframe_core.source_count(store)
+    let scenes = cueframe_core.scene_count(store)
+    let layers = cueframe_core.layer_count(store)
+    let preview = cueframe_core.preview_scene(store)
+    let program = cueframe_core.program_scene(store)
+    "{\"revision\":$rev,\"sources\":$sources,\"scenes\":$scenes,\"layers\":$layers,\"preview\":$preview,\"program\":$program,\"ephemeral\":true,\"external_effects\":false}"
+}
+
+fn kind_name(kind:cueframe_core.SourceKind)->str {
+    match kind{
+        .Display=>"display",.Window=>"window",.Game=>"game",.Camera=>"camera",.Card=>"card",
+        .Media=>"media",.Browser=>"browser",.Text=>"text",.Image=>"image",
+        .Microphone=>"microphone",.SystemAudio=>"system_audio",.AppAudio=>"app_audio"
+    }
+}
+fn bool_json(v:bool)->str{if v {"true"}else{"false"}}
+pub fn draft_snapshot(store:cueframe_core.SceneStore,arguments:std.json.Cursor)->str fails {std.json.Bad}{
+    // Page by one typed collection; never expose an unbounded JSON snapshot.
+    if !fields_match(arguments,["collection","offset","limit"])? {fail bad_input()}
+    let kind=arguments.field("collection")?.as_str()?
+    let offset=arguments.field("offset")?.as_u64()?
+    let limit=arguments.field("limit")?.as_u64()?
+    if limit==0||limit>16||offset>512{fail bad_input()}
+    let out="["
+    let total=if kind=="layers"{cueframe_core.layer_count(store)}else if kind=="sources"{cueframe_core.source_count(store)}else if kind=="scenes"{cueframe_core.scene_count(store)}else if kind=="locked_layers"{cueframe_core.locked_layer_count(store)}else{fail bad_input()}
+    let n=if offset<total{total-offset}else{0}
+    let count=if n<limit{n}else{limit}
+    for i in offset..offset+count{
+        if i>offset{out.push(",")}
+        if kind=="layers"{
+            let .Some(l)=cueframe_core.layer_at(store,i) else {fail bad_input()}
+            let r=l.rect
+            let visible=bool_json(l.visible)
+            let id=l.id
+            let scene=l.scene
+            let src=l.source
+            let order=l.order
+            let x=r.x;let y=r.y;let w=r.width;let h=r.height
+            let cl=r.crop_left;let ct=r.crop_top;let cr=r.crop_right;let cb=r.crop_bottom;let op=r.opacity_permille
+            out.push("{\"id\":$id,\"scene\":$scene,\"source\":$src,\"order\":$order,\"visible\":$visible,\"rect\":{\"x\":$x,\"y\":$y,\"width\":$w,\"height\":$h,\"crop_left\":$cl,\"crop_top\":$ct,\"crop_right\":$cr,\"crop_bottom\":$cb,\"opacity_permille\":$op}}")
+        }else if kind=="sources"{
+            let .Some(src)=cueframe_core.source_at(store,i) else {fail bad_input()}
+            let name=kind_name(src.kind)
+            let id=src.id
+            let gain=src.audio.gain_centidb
+            let mute=bool_json(src.audio.muted)
+            if src.grade==cueframe_core.neutral_grade(){out.push("{\"id\":$id,\"source_kind\":\"$name\",\"gain_centidb\":$gain,\"muted\":$mute}")}else{
+                let sat=src.grade.saturation;let con=src.grade.contrast;let lift=src.grade.lift
+                out.push("{\"id\":$id,\"source_kind\":\"$name\",\"gain_centidb\":$gain,\"muted\":$mute,\"grade\":{\"saturation\":$sat,\"contrast\":$con,\"lift\":$lift}}")
+            }
+        }else{
+            let item=if kind=="locked_layers"{cueframe_core.locked_layer_at(store,i)}else{cueframe_core.scene_at(store,i)}
+            let .Some(id)=item else {fail bad_input()}
+            out.push("{\"id\":$id}")
+        }
+    }
+    out.push("]")
+    let rev=cueframe_core.revision(store)
+    "{\"revision\":$rev,\"collection\":\"$kind\",\"offset\":$offset,\"total\":$total,\"items\":$out,\"ephemeral\":true}"
+}
+// Available ONLY in explicit mcp-local-studio mode. Confirmation is for
+// in-memory synthetic take/undo, never a permission to broadcast or capture.
+pub fn local_studio_take(mut store:cueframe_core.SceneStore,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["expected_revision","confirm_local"])?{fail bad_input()}
+    let rev=c.field("expected_revision")?.as_u64()?
+    let confirm=c.field("confirm_local")?.as_bool()?
+    edit_result(store,cueframe_core.apply(mut store,rev,[.TakePreview],confirm))
+}
+pub fn local_studio_undo(mut store:cueframe_core.SceneStore,c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !fields_match(c,["expected_revision","confirm_local"])?{fail bad_input()}
+    let rev=c.field("expected_revision")?.as_u64()?
+    let confirm=c.field("confirm_local")?.as_bool()?
+    edit_result(store,cueframe_core.undo(mut store,rev,confirm))
+}
+pub fn local_studio_tools_json()->str{
+    "{\"name\":\"local_program_take\",\"description\":\"Explicit revision-checked take into isolated in-memory synthetic program. Requires confirm_local true; never capture, stream or external action.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"expected_revision\",\"confirm_local\"],\"properties\":{\"expected_revision\":{\"type\":\"integer\",\"minimum\":0},\"confirm_local\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},{\"name\":\"local_program_undo\",\"description\":\"Undo one isolated local edit or take. Program rollback requires confirm_local true. Never external action.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"expected_revision\",\"confirm_local\"],\"properties\":{\"expected_revision\":{\"type\":\"integer\",\"minimum\":0},\"confirm_local\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},{\"name\":\"local_studio_render\",\"description\":\"Render current isolated Preview or frozen Program from caller-supplied synthetic RGBA bindings, no real capture, paths, recording or streaming.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"target\",\"canvas\",\"bindings\"],\"properties\":{\"target\":{\"enum\":[\"preview\",\"program\"]},\"canvas\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"width\",\"height\"],\"properties\":{\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":128},\"height\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":128}}},\"bindings\":{\"type\":\"array\",\"maxItems\":8,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"size\",\"rgba\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"size\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"width\",\"height\"],\"properties\":{\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":128},\"height\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":128}}},\"rgba\":{\"type\":\"array\",\"minItems\":4,\"maxItems\":16384,\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}}}}}}},\"annotations\":{\"readOnlyHint\":true,\"openWorldHint\":false}}"
+}
+
+fn edit_result(store: cueframe_core.SceneStore, code: cueframe_core.EditCode) -> str {
+    let state = status_json(store)
+    let name = code_name(code)
+    let accepted = if code == .Applied { "true" } else { "false" }
+    "{\"accepted\":$accepted,\"code\":\"$name\",\"state\":$state}"
+}
+
+pub fn draft_apply(mut store: cueframe_core.SceneStore, arguments: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !fields_match(arguments,["expected_revision","edits"])? { fail bad_input() }
+    let rev = arguments.field("expected_revision")?.as_u64()?
+    let rows = arguments.field("edits")?
+    let edits: Vec<cueframe_core.Edit> = []
+    while rows.next_elem()? is .Some(row) {
+        if edits.len() >= 64 { fail bad_input() }
+        edits.push(parse_edit(row)?)
+    }
+    let code = cueframe_core.apply(mut store,rev,edits,false)
+    edit_result(store,code)
+}
+
+pub fn draft_undo(mut store: cueframe_core.SceneStore, arguments: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !fields_match(arguments,["expected_revision"])? { fail bad_input() }
+    let rev = arguments.field("expected_revision")?.as_u64()?
+    let code = cueframe_core.undo(mut store,rev,false)
+    edit_result(store,code)
+}
+
+// Schema is versioned and machine-readable. Source IDs and geometry are purely
+// declarative; no operation includes a path, device handle, secret or take/live.
+pub fn draft_tools_json() -> str {
+    "{\"name\":\"draft_snapshot\",\"description\":\"Inspect up to 16 typed scene/source/layer or locked-layer ID records from this isolated draft.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"collection\",\"offset\",\"limit\"],\"properties\":{\"collection\":{\"enum\":[\"scenes\",\"sources\",\"layers\",\"locked_layers\"]},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":512},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16}}},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"draft_status\",\"description\":\"Inspect this isolated in-memory draft state. Never a live canvas.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"draft_apply\",\"description\":\"Apply up to 64 atomic revision-checked declarative edits to this isolated draft only. No real source capture or program take. Operations are add_scene,add_source,add_layer,geometry,visibility,lock_layer,remove_layer,remove_source,remove_scene,swap_order,audio_mix,source_grade,stage.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"expected_revision\",\"edits\"],\"properties\":{\"expected_revision\":{\"type\":\"integer\",\"minimum\":0},\"edits\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"oneOf\":[{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\"],\"properties\":{\"kind\":{\"const\":\"add_scene\"},\"id\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\",\"source_kind\"],\"properties\":{\"kind\":{\"const\":\"add_source\"},\"id\":{\"type\":\"integer\",\"minimum\":1},\"source_kind\":{\"enum\":[\"display\",\"window\",\"game\",\"camera\",\"card\",\"media\",\"browser\",\"text\",\"image\",\"microphone\",\"system_audio\",\"app_audio\"]}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\",\"scene\",\"source\",\"order\",\"rect\",\"visible\"],\"properties\":{\"kind\":{\"const\":\"add_layer\"},\"id\":{\"type\":\"integer\",\"minimum\":1},\"scene\":{\"type\":\"integer\",\"minimum\":1},\"source\":{\"type\":\"integer\",\"minimum\":1},\"order\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":511},\"rect\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"x\",\"y\",\"width\",\"height\",\"crop_left\",\"crop_top\",\"crop_right\",\"crop_bottom\",\"opacity_permille\"],\"properties\":{\"x\":{\"type\":\"integer\",\"minimum\":-16384,\"maximum\":16384},\"y\":{\"type\":\"integer\",\"minimum\":-16384,\"maximum\":16384},\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16384},\"height\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16384},\"crop_left\":{\"type\":\"integer\",\"minimum\":0},\"crop_top\":{\"type\":\"integer\",\"minimum\":0},\"crop_right\":{\"type\":\"integer\",\"minimum\":0},\"crop_bottom\":{\"type\":\"integer\",\"minimum\":0},\"opacity_permille\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1000}}},\"visible\":{\"type\":\"boolean\"}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\",\"rect\"],\"properties\":{\"kind\":{\"const\":\"geometry\"},\"id\":{\"type\":\"integer\",\"minimum\":1},\"rect\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"x\",\"y\",\"width\",\"height\",\"crop_left\",\"crop_top\",\"crop_right\",\"crop_bottom\",\"opacity_permille\"],\"properties\":{\"x\":{\"type\":\"integer\",\"minimum\":-16384,\"maximum\":16384},\"y\":{\"type\":\"integer\",\"minimum\":-16384,\"maximum\":16384},\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16384},\"height\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16384},\"crop_left\":{\"type\":\"integer\",\"minimum\":0},\"crop_top\":{\"type\":\"integer\",\"minimum\":0},\"crop_right\":{\"type\":\"integer\",\"minimum\":0},\"crop_bottom\":{\"type\":\"integer\",\"minimum\":0},\"opacity_permille\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1000}}}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\",\"visible\"],\"properties\":{\"kind\":{\"const\":\"visibility\"},\"id\":{\"type\":\"integer\",\"minimum\":1},\"visible\":{\"type\":\"boolean\"}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\"],\"properties\":{\"kind\":{\"const\":\"remove_layer\"},\"id\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\"],\"properties\":{\"kind\":{\"const\":\"remove_source\"},\"id\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\"],\"properties\":{\"kind\":{\"const\":\"remove_scene\"},\"id\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"first\",\"second\"],\"properties\":{\"kind\":{\"const\":\"swap_order\"},\"first\":{\"type\":\"integer\",\"minimum\":1},\"second\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\",\"gain_centidb\",\"muted\"],\"properties\":{\"kind\":{\"const\":\"audio_mix\"},\"id\":{\"type\":\"integer\",\"minimum\":1},\"gain_centidb\":{\"type\":\"integer\",\"minimum\":-6000,\"maximum\":1200},\"muted\":{\"type\":\"boolean\"}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\"],\"properties\":{\"kind\":{\"const\":\"stage\"},\"id\":{\"type\":\"integer\",\"minimum\":1}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\",\"grade\"],\"properties\":{\"kind\":{\"const\":\"source_grade\"},\"id\":{\"type\":\"integer\",\"minimum\":1},\"grade\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"saturation\",\"contrast\",\"lift\"],\"properties\":{\"saturation\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2000},\"contrast\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2000},\"lift\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2000}}}}},{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"kind\",\"id\",\"locked\"],\"properties\":{\"kind\":{\"const\":\"lock_layer\"},\"id\":{\"type\":\"integer\",\"minimum\":1},\"locked\":{\"type\":\"boolean\"}}}]}}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},{\"name\":\"draft_undo\",\"description\":\"Undo last successful batch in this isolated draft; revision advances.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"expected_revision\"],\"properties\":{\"expected_revision\":{\"type\":\"integer\",\"minimum\":0}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}"
+}

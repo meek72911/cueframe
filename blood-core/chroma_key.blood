@@ -1,0 +1,26 @@
+namespace cueframe_core
+// Local still source only: deterministic RGB channel-dominance matte,
+// not measured camera chroma, color-space or real-time device support.
+@derive(Copy, Eq)
+pub enum KeyChannel{Green,Blue}
+@derive(Copy, Eq)
+pub struct ChromaKey {pub channel:KeyChannel,pub threshold:u32,pub softness:u32,pub spill_permille:u32}
+pub fn valid_chroma_key(k:ChromaKey)->bool{k.threshold>=1&&k.threshold<=254&&k.softness>=1&&k.softness<=255-k.threshold&&k.spill_permille<=1000}
+pub fn chroma_key_rgba8(src:[u8],mut dst:[u8],k:ChromaKey)->bool{
+    if !valid_chroma_key(k)||src.len()==0||src.len()!=dst.len()||src.len()%4!=0||src.len()>230400{return false}
+    let threshold=k.threshold.to_u64();let softness=k.softness.to_u64();let spill=k.spill_permille.to_u64()
+    let channel:u64=if k.channel==.Green{1}else{2};let other:u64=3-channel
+    for p in 0..src.len()/4{
+        let i=p*4
+        let c=src[i+channel].to_u64();let max_other=std.num.max<u64>(src[i].to_u64(),src[i+other].to_u64())
+        let dominance=if c>max_other{c-max_other}else{0}
+        let keep=if dominance<=threshold{softness}else if dominance>=threshold+softness{0}else{softness-(dominance-threshold)}
+        let alpha=(src[i+3].to_u64()*keep+softness/2)/softness
+        let removed=(dominance*(softness-keep)*spill+softness*500)/(softness*1000)
+        if alpha==0{
+            for a in 0..4{dst[i+a]=0}
+        }else{
+            dst[i]=src[i];dst[i+other]=src[i+other];dst[i+channel]=(c-removed).to_u8();dst[i+3]=alpha.to_u8()
+        }
+    };true
+}

@@ -1,0 +1,358 @@
+namespace cueframe_core
+
+// All source handles are declarative IDs. No capture permission, URL, file path,
+// credentials, native window handle or arbitrary command is represented here.
+@derive(Copy, Eq)
+pub enum SourceKind {
+    Display,
+    Window,
+    Game,
+    Camera,
+    Card,
+    Media,
+    Browser,
+    Text,
+    Image,
+    Microphone,
+    SystemAudio,
+    AppAudio,
+}
+
+@derive(Copy, Eq)
+pub struct Audio {
+    pub gain_centidb: i64,
+    pub muted: bool,
+}
+
+@derive(Copy, Eq)
+pub struct Source {
+    pub id: u64,
+    pub kind: SourceKind,
+    pub audio: Audio,
+    pub grade: ColorGrade,
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub crop_left: u32,
+    pub crop_top: u32,
+    pub crop_right: u32,
+    pub crop_bottom: u32,
+    pub opacity_permille: u32,
+}
+
+pub fn valid_rect(r: Rect) -> bool {
+    if r.x < -16384 || r.x > 16384 || r.y < -16384 || r.y > 16384 { return false }
+    if r.width < 1 || r.width > 16384 || r.height < 1 || r.height > 16384 || r.opacity_permille > 1000 { return false }
+    // Validate individual values before additions, avoiding overflow.
+    if r.crop_left >= r.width || r.crop_right >= r.width || r.crop_top >= r.height || r.crop_bottom >= r.height { return false }
+    r.crop_left + r.crop_right < r.width && r.crop_top + r.crop_bottom < r.height
+}
+
+pub fn rect_720() -> Rect {
+    Rect { x: 0, y: 0, width: 1280, height: 720, crop_left: 0, crop_top: 0, crop_right: 0, crop_bottom: 0, opacity_permille: 1000 }
+}
+
+@derive(Copy, Eq)
+pub struct Layer {
+    pub id: u64,
+    pub scene: u64,
+    pub source: u64,
+    pub rect: Rect,
+    pub order: u16,
+    pub visible: bool,
+}
+
+@derive(Copy, Eq)
+pub enum Edit {
+    AddSource(Source),
+    AddScene(u64),
+    AddLayer(Layer),
+    Geometry(u64, Rect),
+    Visibility(u64, bool),
+    LockLayer(u64, bool),
+    RemoveLayer(u64),
+    RemoveSource(u64),
+    RemoveScene(u64),
+    SwapOrder(u64, u64),
+    AudioMix(u64, Audio),
+    SourceGrade(u64, ColorGrade),
+    Stage(u64),
+    TakePreview,
+}
+
+@derive(Copy, Eq)
+pub enum EditCode {
+    Applied,
+    StaleRevision,
+    Locked,
+    Invalid,
+    Capacity,
+    Missing,
+    Duplicate,
+    ConfirmTake,
+    NothingToUndo,
+    RevisionExhausted,
+}
+
+struct Snapshot {
+    sources: Vec<Source>,
+    scenes: Vec<u64>,
+    layers: Vec<Layer>,
+    locked_layers: Vec<u64>,
+    preview: u64,
+    program: u64,
+    program_serial: u64,
+    program_sources: Vec<Source>,
+    program_layers: Vec<Layer>,
+}
+
+pub struct SceneStore {
+    priv current: Snapshot,
+    priv history: Vec<Snapshot>,
+    priv rev: u64,
+}
+
+pub fn new_scene_store() -> SceneStore {
+    SceneStore { current: Snapshot { sources: [], scenes: [], layers: [], locked_layers: [], preview: 0, program: 0, program_serial: 0, program_sources: [], program_layers: [] }, history: [], rev: 0 }
+}
+
+pub fn revision(store: SceneStore) -> u64 { store.rev }
+pub fn source_count(store: SceneStore) -> u64 { store.current.sources.len() }
+pub fn scene_count(store: SceneStore) -> u64 { store.current.scenes.len() }
+pub fn layer_count(store: SceneStore) -> u64 { store.current.layers.len() }
+pub fn locked_layer_count(store:SceneStore)->u64{store.current.locked_layers.len()}
+pub fn locked_layer_at(store:SceneStore,i:u64)->Option<u64>{if i>=store.current.locked_layers.len(){.None}else{.Some(store.current.locked_layers[i])}}
+pub fn layer_locked(store:SceneStore,id:u64)->bool{store.current.locked_layers.contains(id)}
+pub fn source_at(store:SceneStore,i:u64)->Option<Source>{
+    if i>=store.current.sources.len(){return .None}
+    .Some(store.current.sources[i])
+}
+pub fn scene_at(store:SceneStore,i:u64)->Option<u64>{
+    if i>=store.current.scenes.len(){return .None}
+    .Some(store.current.scenes[i])
+}
+pub fn layer_at(store:SceneStore,i:u64)->Option<Layer>{
+    if i>=store.current.layers.len(){return .None}
+    .Some(store.current.layers[i])
+}
+pub fn preview_scene(store: SceneStore) -> u64 { store.current.preview }
+pub fn program_scene(store: SceneStore) -> u64 { store.current.program }
+pub fn program_layer_count(store: SceneStore) -> u64 { store.current.program_layers.len() }
+pub fn program_source_count(store: SceneStore) -> u64 { store.current.program_sources.len() }
+pub fn program_layer_at(store: SceneStore,i: u64) -> Option<Layer> {
+    if i >= store.current.program_layers.len() { return .None }
+    .Some(store.current.program_layers[i])
+}
+pub fn program_source_at(store: SceneStore,i: u64) -> Option<Source> {
+    if i >= store.current.program_sources.len() { return .None }
+    .Some(store.current.program_sources[i])
+}
+
+fn source_index(s: Snapshot, id: u64) -> Option<u64> {
+    for i in 0..s.sources.len() {
+        if s.sources[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn layer_index(s: Snapshot, id: u64) -> Option<u64> {
+    for i in 0..s.layers.len() {
+        if s.layers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_layer(store: SceneStore, id: u64) -> Option<Layer> {
+    if layer_index(store.current,id) is .Some(i) { return .Some(store.current.layers[i]) }
+    .None
+}
+pub fn find_source(store: SceneStore, id: u64) -> Option<Source> {
+    if source_index(store.current,id) is .Some(i) { return .Some(store.current.sources[i]) }
+    .None
+}
+
+fn valid_audio(a: Audio) -> bool {
+    a.gain_centidb >= -6000 && a.gain_centidb <= 1200
+}
+
+fn audio_kind(k: SourceKind) -> bool {
+    k == .Microphone || k == .SystemAudio || k == .AppAudio || k == .Camera || k == .Card || k == .Media || k == .Browser || k == .Window || k == .Game || k == .Display
+}
+
+fn audio_only(k:SourceKind)->bool{k==.Microphone||k==.SystemAudio||k==.AppAudio}
+
+fn apply_one(mut s: Snapshot, edit: Edit, operator_take: bool) -> EditCode {
+    match edit {
+        .AddSource(source) => {
+            if source.id == 0 || !valid_audio(source.audio) || !valid_grade(source.grade) { return .Invalid }
+            if !audio_kind(source.kind) && (source.audio.gain_centidb != 0 || source.audio.muted) { return .Invalid }
+            if audio_only(source.kind)&&source.grade!=neutral_grade(){return .Invalid}
+            if source_index(s,source.id).is_some() { return .Duplicate }
+            if s.sources.len() >= 128 { return .Capacity }
+            s.sources.push(source)
+        },
+        .AddScene(id) => {
+            if id == 0 { return .Invalid }
+            if s.scenes.contains(id) { return .Duplicate }
+            if s.scenes.len() >= 64 { return .Capacity }
+            s.scenes.push(id)
+        },
+        .AddLayer(layer) => {
+            if layer.id == 0 || layer.order >= 512 || !valid_rect(layer.rect) { return .Invalid }
+            if !s.scenes.contains(layer.scene) || source_index(s,layer.source).is_none() { return .Missing }
+            let .Some(index) = source_index(s,layer.source) else { return .Missing }
+            let kind = s.sources[index].kind
+            if kind == .Microphone || kind == .SystemAudio || kind == .AppAudio { return .Invalid }
+            if layer_index(s,layer.id).is_some() { return .Duplicate }
+            for existing in s.layers {
+                if existing.scene == layer.scene && existing.order == layer.order { return .Duplicate }
+            }
+            if s.layers.len() >= 512 { return .Capacity }
+            s.layers.push(layer)
+        },
+        .Geometry(id,rect) => {
+            if !valid_rect(rect) { return .Invalid }
+            let .Some(index) = layer_index(s,id) else { return .Missing }
+            if s.locked_layers.contains(id){return .Locked}
+            s.layers[index].rect = rect
+        },
+        .Visibility(id,visible) => {
+            let .Some(index) = layer_index(s,id) else { return .Missing }
+            s.layers[index].visible = visible
+        },
+        .LockLayer(id,locked) => {
+            if layer_index(s,id).is_none(){return .Missing}
+            if locked{
+                if !s.locked_layers.contains(id){s.locked_layers.push(id)}
+            }else{
+                let kept:Vec<u64>=[]
+                for item in s.locked_layers{if item!=id{kept.push(item)}}
+                s.locked_layers=move kept
+            }
+        },
+        .RemoveLayer(id) => {
+            let .Some(index) = layer_index(s,id) else { return .Missing }
+            if s.locked_layers.contains(id){return .Locked}
+            if s.layers[index].scene == s.program && !operator_take { return .ConfirmTake }
+            let kept: Vec<Layer> = []
+            for item in s.layers { if item.id != id { kept.push(item) } }
+            s.layers = move kept
+        },
+        .RemoveSource(id) => {
+            if source_index(s,id).is_none() { return .Missing }
+            // No implicit cascade: the caller must remove all references in
+            // the same revision-checked batch or refuse atomically.
+            for item in s.layers { if item.source == id { return .Invalid } }
+            let kept: Vec<Source> = []
+            for item in s.sources { if item.id != id { kept.push(item) } }
+            s.sources = move kept
+        },
+        .RemoveScene(id) => {
+            if !s.scenes.contains(id) { return .Missing }
+            if s.program == id { return .ConfirmTake }
+            if s.preview == id { return .Invalid }
+            for item in s.layers { if item.scene == id { return .Invalid } }
+            let kept: Vec<u64> = []
+            for item in s.scenes { if item != id { kept.push(item) } }
+            s.scenes = move kept
+        },
+        .SwapOrder(first,second) => {
+            if first == second { return .Invalid }
+            let .Some(i) = layer_index(s,first) else { return .Missing }
+            let .Some(j) = layer_index(s,second) else { return .Missing }
+            if s.locked_layers.contains(first)||s.locked_layers.contains(second){return .Locked}
+            if s.layers[i].scene != s.layers[j].scene { return .Invalid }
+            if s.layers[i].scene == s.program && !operator_take { return .ConfirmTake }
+            let order = s.layers[i].order
+            s.layers[i].order = s.layers[j].order
+            s.layers[j].order = order
+        },
+        .AudioMix(id,audio) => {
+            if !valid_audio(audio) { return .Invalid }
+            let .Some(index) = source_index(s,id) else { return .Missing }
+            if !audio_kind(s.sources[index].kind) { return .Invalid }
+            s.sources[index].audio = audio
+        },
+        .SourceGrade(id,grade) => {
+            if !valid_grade(grade){return .Invalid}
+            let .Some(index)=source_index(s,id)else{return .Missing}
+            if audio_only(s.sources[index].kind){return .Invalid}
+            s.sources[index].grade=grade
+        },
+        .Stage(id) => {
+            if !s.scenes.contains(id) { return .Missing }
+            s.preview = id
+        },
+        .TakePreview => {
+            if !operator_take { return .ConfirmTake }
+            if s.preview == 0 || !s.scenes.contains(s.preview) { return .Missing }
+            if s.program_serial == std.u64.MAX { return .RevisionExhausted }
+            let frozen: Vec<Layer> = []
+            for item in s.layers { if item.scene == s.preview { frozen.push(item) } }
+            s.program_layers = move frozen
+            // Global mix/source descriptors are frozen too; live media buffers
+            // are intentionally not owned by this capability-free state.
+            s.program_sources = s.sources.clone()
+            s.program = s.preview
+            s.program_serial += 1
+        },
+    }
+    .Applied
+}
+
+// Atomic bounded batch. One writer must own the store; other agents submit
+// revision-scoped proposals via host IPC. No live effects here. A host must
+// independently enforce actual permission/confirmation for capture or output.
+pub fn apply(mut store: SceneStore, expected_rev: u64, edits: [Edit], operator_take: bool) -> EditCode {
+    if expected_rev != store.rev { return .StaleRevision }
+    if store.rev == std.u64.MAX { return .RevisionExhausted }
+    if edits.is_empty() { return .Invalid }
+    if edits.len() > 64 { return .Capacity }
+    let staged = store.current.clone()
+    for edit in edits {
+        let result = apply_one(mut staged,edit,operator_take)
+        if result != .Applied { return result }
+    }
+    store.history.clear()
+    store.history.push(store.current.clone())
+    store.current = staged
+    store.rev += 1
+    .Applied
+}
+
+// One bounded local undo snapshot; revision still advances so stale agents
+// cannot overwrite it. Real program/stream rollback must be host-confirmed.
+pub fn undo(mut store: SceneStore, expected_rev: u64, operator_take: bool) -> EditCode {
+    if expected_rev != store.rev { return .StaleRevision }
+    if store.rev == std.u64.MAX { return .RevisionExhausted }
+    if store.history.is_empty() { return .NothingToUndo }
+    if (store.history[0].program != store.current.program || store.history[0].program_serial != store.current.program_serial) && !operator_take { return .ConfirmTake }
+    let old = store.history[0].clone()
+    store.history.clear()
+    store.current = old
+    store.rev += 1
+    .Applied
+}
+
+// An explicit selection is temporary; this is not a persistent group node.
+// A single transaction preserves all relative positions, lock and Program state.
+pub fn move_layer_selection(mut store:SceneStore,expected_rev:u64,scene:u64,ids:[u64],dx:i64,dy:i64)->EditCode{
+    if expected_rev!=revision(store){return .StaleRevision}
+    if scene==0||scene!=preview_scene(store)||ids.len()<2||ids.len()>16||dx < -16384||dx>16384||dy < -16384||dy>16384||(dx==0&&dy==0){return .Invalid}
+    let seen:Vec<u64>=[];let edits:Vec<Edit>=[]
+    for id in ids{
+        if seen.contains(id){return .Duplicate};seen.push(id)
+        let .Some(layer)=find_layer(store,id)else{return .Missing}
+        if layer.scene!=scene{return .Invalid}
+        if layer_locked(store,id){return .Locked}
+        let r=layer.rect;let x=r.x.to_i64()+dx;let y=r.y.to_i64()+dy
+        if x < -16384||x>16384||y < -16384||y>16384{return .Invalid}
+        r.x=x.to_i32();r.y=y.to_i32();edits.push(.Geometry(id,r))
+    }
+    apply(mut store,expected_rev,edits,false)
+}

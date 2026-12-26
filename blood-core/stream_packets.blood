@@ -1,0 +1,135 @@
+namespace cueframe_core
+
+// Dry-run compressed GOP packet accounting. No payload bytes, codec, sockets,
+// URL, credentials or endpoints; real host owns every buffer and actual IO.
+@derive(Copy,Eq)
+pub struct StreamPacket{
+    pub session:u64,
+    pub generation:u64,
+    pub lease:u64,
+    pub bytes:u64,
+    pub pts_ns:u64,
+    pub keyframe:bool,
+}
+@derive(Copy,Eq)
+pub enum PacketCode{Queued,Resynced,RefusedCallerOwned,DuplicateOwned,NeedKeyframe}
+pub struct PacketAdmission{pub code:PacketCode,pub retired:Vec<u64>}
+@derive(Copy,Eq)
+pub struct PacketCompletion{pub lease:u64,pub count_as_sent:bool}
+pub struct StreamAction{pub code:DestinationResult,pub retired:Vec<u64>}
+pub struct PacketStream{
+    priv dest:Destination,
+    priv pending:Vec<StreamPacket>,
+    priv claimed:Option<StreamPacket>,
+    priv bytes:u64,
+    priv high_lease:u64,
+    priv last_pts:Option<u64>,
+    priv last_now:u64,
+    priv needs_key:bool,
+    priv accepted:u64,
+    priv dropped:u64,
+    priv sent:u64,
+}
+pub fn new_packet_stream(id:u64,transport:Transport)->PacketStream{
+    PacketStream{dest:new_destination(id,transport),pending:[],claimed:.None,bytes:0,high_lease:0,last_pts:.None,last_now:0,needs_key:true,accepted:0,dropped:0,sent:0}
+}
+@derive(Eq)
+pub struct PacketStatus{
+    pub phase:DestinationPhase,
+    pub session:u64,
+    pub generation:u64,
+    pub retry_after_ms:u64,
+    pub bytes:u64,
+    pub pending:u64,
+    pub claimed:bool,
+    pub needs_key:bool,
+    pub accepted:u64,
+    pub dropped:u64,
+    pub sent:u64,
+}
+pub fn packet_status(s:PacketStream)->PacketStatus{
+    PacketStatus{phase:s.dest.phase,session:s.dest.session,generation:s.dest.generation,retry_after_ms:s.dest.retry_after_ms,bytes:s.bytes,pending:s.pending.len(),claimed:s.claimed.is_some(),needs_key:s.needs_key,accepted:s.accepted,dropped:s.dropped,sent:s.sent}
+}
+fn packet_flush(mut s:PacketStream)->Vec<u64>{
+    let retired:Vec<u64>=[]
+    for p in s.pending{retired.push(p.lease);s.bytes-=p.bytes;s.dropped=s.dropped.saturating_add(1)}
+    s.pending=[]
+    s.needs_key=true
+    retired
+}
+pub fn packet_start(mut s:PacketStream,session:u64,confirmed:bool)->DestinationResult{
+    if s.claimed.is_some()||!s.pending.is_empty(){return .WrongPhase}
+    let code=destination_start(mut s.dest,session,confirmed)
+    if code==.Applied{s.bytes=0;s.last_pts=.None;s.last_now=0;s.needs_key=true;s.accepted=0;s.dropped=0;s.sent=0}
+    code
+}
+pub fn packet_connected(mut s:PacketStream,session:u64,generation:u64)->DestinationResult{
+    destination_connected(mut s.dest,session,generation)
+}
+pub fn packet_disconnect(mut s:PacketStream,session:u64,generation:u64,now:u64)->StreamAction{
+    if now<s.last_now||now>std.u64.MAX-4000{return StreamAction{code:.Invalid,retired:[]}}
+    let code=destination_disconnect(mut s.dest,session,generation,now)
+    if code==.Applied||code==.RetryLimit{s.last_now=now}
+    let retired:Vec<u64>=if code==.Applied||code==.RetryLimit{packet_flush(mut s)}else{[]}
+    StreamAction{code:code,retired:move retired}
+}
+pub fn packet_retry(mut s:PacketStream,session:u64,generation:u64,now:u64)->DestinationResult{
+    if s.claimed.is_some(){return .WrongPhase}
+    if now<s.last_now||now>std.u64.MAX-4000{return .Invalid}
+    let code=destination_retry(mut s.dest,session,generation,now)
+    if code==.Applied{s.last_pts=.None;s.last_now=now;s.needs_key=true}
+    code
+}
+pub fn packet_stop(mut s:PacketStream,session:u64)->StreamAction{
+    let code=destination_stop(mut s.dest,session)
+    let retired:Vec<u64>=if code==.Applied{packet_flush(mut s)}else{[]}
+    StreamAction{code:code,retired:move retired}
+}
+pub fn packet_stopped(mut s:PacketStream,session:u64,generation:u64)->DestinationResult{
+    if s.claimed.is_some(){return .WrongPhase}
+    destination_stopped(mut s.dest,session,generation)
+}
+fn packet_owned(s:PacketStream,id:u64)->bool{
+    if s.claimed is .Some(p){if p.lease==id{return true}}
+    for p in s.pending{if p.lease==id{return true}}
+    false
+}
+fn packet_fits(s:PacketStream,bytes:u64)->bool{
+    s.pending.len()+(if s.claimed.is_some(){1}else{0})<8&&s.bytes+bytes<=4*1024*1024
+}
+pub fn packet_submit(mut s:PacketStream,p:StreamPacket)->PacketAdmission{
+    if packet_owned(s,p.lease){return PacketAdmission{code:.DuplicateOwned,retired:[]}}
+    if s.dest.phase!=.Live||s.dest.session!=p.session||s.dest.generation!=p.generation||p.lease<=s.high_lease||p.bytes==0||p.bytes>1024*1024{return PacketAdmission{code:.RefusedCallerOwned,retired:[]}}
+    if s.last_pts is .Some(prev){if p.pts_ns<=prev{return PacketAdmission{code:.RefusedCallerOwned,retired:[]}}}
+    if s.needs_key&&!p.keyframe{return PacketAdmission{code:.NeedKeyframe,retired:[]}}
+    let retired:Vec<u64>=[]
+    let resynced=false
+    if !packet_fits(s,p.bytes){
+        retired=packet_flush(mut s);resynced=true
+        if !p.keyframe||!packet_fits(s,p.bytes){return PacketAdmission{code:.NeedKeyframe,retired:move retired}}
+    }
+    s.pending.push(p);s.bytes+=p.bytes;s.high_lease=p.lease;s.last_pts=.Some(p.pts_ns);s.needs_key=false;s.accepted=s.accepted.saturating_add(1)
+    PacketAdmission{code:if resynced{.Resynced}else{.Queued},retired:move retired}
+}
+pub fn packet_claim(mut s:PacketStream)->Option<StreamPacket>{
+    if s.dest.phase!=.Live||s.claimed.is_some()||s.pending.is_empty(){return .None}
+    let packet=s.pending[0];let next:Vec<StreamPacket>=[]
+    for i in 1..s.pending.len(){next.push(s.pending[i])}
+    s.pending=move next;s.claimed=.Some(packet);.Some(packet)
+}
+// Successful completion is accounting only; a host cannot unsend real bytes.
+// Disconnect/stop makes old completion count false and retry waits until
+// claimed ownership returned. Failed transport must explicitly disconnect and retire pending before
+// completion. No implicit drop hides release IDs.
+pub fn packet_complete(mut s:PacketStream,session:u64,generation:u64,lease:u64,transport_ok:bool)->Option<PacketCompletion>{
+    let .Some(p)=s.claimed else{return .None}
+    if p.session!=session||p.generation!=generation||p.lease!=lease{return .None}
+    // Explicit transport disconnect comes before failure completion; reject
+    // a failed live ACK without returning ownership to ensure queued retire
+    // IDs can never disappear behind an implicit disconnect.
+    if !transport_ok&&s.dest.phase==.Live{return .None}
+    let sent=transport_ok&&s.dest.phase==.Live&&s.dest.session==session&&s.dest.generation==generation
+    if sent{s.sent=s.sent.saturating_add(1)}else{s.dropped=s.dropped.saturating_add(1)}
+    s.bytes-=p.bytes;s.claimed=.None
+    .Some(PacketCompletion{lease:lease,count_as_sent:sent})
+}

@@ -1,0 +1,69 @@
+namespace cueframe_agent
+
+fn bus_channel(c:std.json.Cursor)->cueframe_core.BusChannel fails{std.json.Bad}{
+    if !pcm_fields(c,["gain_q15","balance_q15","muted","solo"])?{fail bad_pcm()}
+    let gain=c.field("gain_q15")?.as_u64()?
+    let pan=c.field("balance_q15")?.as_i64()?
+    if gain>65536||pan< -32768||pan>32768{fail bad_pcm()}
+    cueframe_core.BusChannel{gain_q15:gain.to_u32(),balance_q15:pan.to_i32(),muted:c.field("muted")?.as_bool()?,solo:c.field("solo")?.as_bool()?}
+}
+pub fn bus_block(c:std.json.Cursor)->str fails{std.json.Bad}{
+    if !pcm_fields(c,["samples","channels","master"])?{fail bad_pcm()}
+    let input=samples(c.field("samples")?)?
+    if input.len()%8!=0{fail bad_pcm()}
+    let config:Vec<cueframe_core.BusChannel>=[]
+    let rows=c.field("channels")?
+    while rows.next_elem()? is .Some(v){
+        if config.len()>=4{fail bad_pcm()}
+        config.push(bus_channel(v)?)
+    }
+    if config.len()!=4{fail bad_pcm()}
+    let m=c.field("master")?
+    if !pcm_fields(m,["gain_q15","muted"])?{fail bad_pcm()}
+    let g=m.field("gain_q15")?.as_u64()?
+    if g>65536{fail bad_pcm()}
+    let master=cueframe_core.BusMaster{gain_q15:g.to_u32(),muted:m.field("muted")?.as_bool()?}
+    let out=Vec.filled<i16>(input.len()/4,0)
+    let peaks=Vec.filled<u32>(8,0)
+    let .Some(stats)=cueframe_core.mix_four_stereo_pcm16(input,config,master,mut out,mut peaks)else{fail bad_pcm()}
+    let result="["
+    for i in 0..out.len(){
+        if i>0{result.push(",")}
+        let s=out[i].to_i64()
+        result.push("$s")
+    }
+    result.push("]")
+    let meters="["
+    for i in 0..peaks.len(){
+        if i>0{meters.push(",")}
+        let p=peaks[i]
+        meters.push("$p")
+    }
+    meters.push("]")
+    let frames=stats.frames
+    let left=stats.peak_out_left;let right=stats.peak_out_right;let clips=stats.clipped_samples
+    "{\"ok\":true,\"scope\":\"offline_four_source_pcm16\",\"pcm16le_interleaved\":$result,\"frames\":$frames,\"source_peaks\":$meters,\"peak_out_left\":$left,\"peak_out_right\":$right,\"clipped_samples\":$clips}"
+}
+pub fn bus_stream() needs {std.sys.Stdio} fails{std.sys.IoError}{
+    let chunk=std.bytes.Bytes.with_capacity(4096)
+    let line=std.bytes.Bytes.with_capacity(4096)
+    let overflow=false
+    while std.sys.Stdio.read_in(mut chunk)?>0{
+        for byte in chunk.view_of(){
+            if byte==10{
+                let response=if overflow{"{\"ok\":false}"}else{
+                    try{
+                        let body=line.to_str()?
+                        let _=std.json.decode_value_bytes(body,16)?
+                        bus_block(std.json.Cursor.new(body))?
+                    }catch{std.Malformed{..}=>"{\"ok\":false}",std.json.Bad{..}=>"{\"ok\":false}"}
+                }
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear()
+                overflow=false
+            }else if line.len()<16384&&!overflow{line.push_byte(byte)}else{overflow=true}
+        }
+        chunk.clear()
+    }
+    if overflow||!line.is_empty(){std.sys.Stdio.write_out("{\"ok\":false}\n")?}
+}

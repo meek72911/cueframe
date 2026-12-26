@@ -1,0 +1,83 @@
+namespace cueframe_core
+
+// Reversible, capability-free source chooser. Native host creates bounded
+// opaque source catalog from supported OS picker/discovery; labels/handles live
+// outside this store. Selected spec alone grants no permission to capture.
+@derive(Copy,Eq)
+pub struct SourceProposal {
+    pub catalog_revision:u64,
+    pub ticket:u64,
+    pub spec:CaptureSpec,
+}
+@derive(Copy,Eq)
+pub enum CatalogResult { Applied, Stale, Invalid, Exhausted }
+@derive(Copy,Eq)
+pub enum ProposalResult { Proposed(SourceProposal), Stale, Missing, Exhausted }
+@derive(Copy,Eq)
+pub enum SelectionResult { Selected(CaptureSpec), Denied, Cancelled, Stale, Missing }
+pub struct SourceSelector {
+    priv revision:u64,
+    priv ticket:u64,
+    priv catalog:Vec<CaptureSpec>,
+    priv pending:Option<SourceProposal>,
+    priv selected:Option<CaptureSpec>,
+}
+pub fn new_source_selector()->SourceSelector{SourceSelector{revision:0,ticket:0,catalog:[],pending:.None,selected:.None}}
+pub fn selector_revision(s:SourceSelector)->u64{s.revision}
+pub fn selector_count(s:SourceSelector)->u64{s.catalog.len()}
+pub fn selector_pending(s:SourceSelector)->Option<SourceProposal>{s.pending}
+pub fn selector_selected(s:SourceSelector)->Option<CaptureSpec>{s.selected}
+pub fn selector_at(s:SourceSelector,i:u64)->Option<CaptureSpec>{if i>=s.catalog.len(){return .None};.Some(s.catalog[i])}
+fn selection_spec_valid(spec:CaptureSpec)->bool{
+    spec.source_id!=0&&valid_capture_dimensions(spec.width,spec.height,spec.format)
+}
+fn catalog_contains(items:[CaptureSpec],spec:CaptureSpec)->bool{for item in items{if item==spec{return true}};false}
+// Atomic immutable catalog replacement. A selected identity that disappears or
+// changes kind/format/dimensions is invalidated rather than auto-falling back.
+pub fn selector_refresh(mut s:SourceSelector,expected_revision:u64,items:[CaptureSpec])->CatalogResult{
+    if expected_revision!=s.revision{return .Stale}
+    if s.revision==std.u64.MAX{return .Exhausted}
+    if items.len()>128{return .Invalid}
+    let next:Vec<CaptureSpec>=[]
+    for item in items{
+        if !selection_spec_valid(item){return .Invalid}
+        for old in next{if old.source_id==item.source_id{return .Invalid}}
+        next.push(item)
+    }
+    if s.selected is .Some(old){if !catalog_contains(next,old){s.selected=.None}}
+    s.catalog=move next
+    s.pending=.None
+    s.revision+=1
+    .Applied
+}
+pub fn selector_propose(mut s:SourceSelector,expected_revision:u64,source_id:u64)->ProposalResult{
+    if expected_revision!=s.revision{return .Stale}
+    if s.ticket==std.u64.MAX{return .Exhausted}
+    for spec in s.catalog{
+        if spec.source_id==source_id{
+            s.ticket+=1
+            let p=SourceProposal{catalog_revision:s.revision,ticket:s.ticket,spec:spec}
+            s.pending=.Some(p)
+            return .Proposed(p)
+        }
+    }
+    .Missing
+}
+pub fn selector_confirm(mut s:SourceSelector,expected_revision:u64,ticket:u64,host_consented:bool)->SelectionResult{
+    if expected_revision!=s.revision{return .Stale}
+    let .Some(p)=s.pending else{return .Missing}
+    if p.ticket!=ticket||p.catalog_revision!=s.revision{return .Stale}
+    s.pending=.None
+    if !host_consented{return .Denied}
+    if !catalog_contains(s.catalog,p.spec){return .Missing}
+    s.selected=.Some(p.spec)
+    .Selected(p.spec)
+}
+pub fn selector_cancel(mut s:SourceSelector,expected_revision:u64,ticket:u64)->SelectionResult{
+    if expected_revision!=s.revision{return .Stale}
+    let .Some(p)=s.pending else{return .Missing}
+    if p.ticket!=ticket||p.catalog_revision!=s.revision{return .Stale}
+    s.pending=.None
+    .Cancelled
+}
+pub fn selector_revoke(mut s:SourceSelector){s.pending=.None;s.selected=.None}

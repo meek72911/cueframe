@@ -35,6 +35,7 @@ def call(url, op, data):
 def decode(result, name, minimum):
     file = result["files"][0]
     assert file["exists"] and file["audio_tracks"] == 0
+    assert file["mp4_headers_ok"] is True, file
     assert result["errors"] == 0 and not result["metrics_incomplete"]
     assert result["duration_seconds"] >= minimum, result["duration_seconds"]
     assert file["frames"] >= 1
@@ -68,6 +69,9 @@ def verify(url):
     code, direct = call(url,"check",dict(options,composite=False,iso=True))
     assert code == 200,direct
     decode(direct,"direct",29.5)
+    code, high = call(url, "check", dict(options, height=1080, duration_seconds=10, composite=False, iso=True))
+    assert code == 200, high
+    decode(high, "1080p direct", 9.5)
     token = secrets.token_hex(16)
     with ThreadPoolExecutor(max_workers=1) as pool:
         take = pool.submit(call,url,"check",dict(options,request_id=token,duration_seconds=45,composite=False,iso=True))
